@@ -47,13 +47,16 @@ a hypothesis.
 
 ## Data
 
-We plan to use two public datasets, totaling approximately 300 MB, prepared
-for analysis with **Parquet and DuckDB**.
+We use four public datasets, prepared as **Parquet** for analysis with pandas and DuckDB.
+Columns, caveats and rebuild commands are in [`docs/DATA.md`](docs/DATA.md);
+sources, licenses and citations are in [`docs/SOURCES.md`](docs/SOURCES.md).
 
 | Dataset | Role in the project |
 | --- | --- |
-| **Battery and Heating Data in Real Driving Cycles** — BMW i3, 72 trips | Healthy baseline: voltage, current, temperature, speed, GPS altitude, ambient temperature, and available thermal management signals. Synthetic anomalies and sensor noise will be injected into the final trips. |
-| **LG 18650HG2 Li-ion Battery Data** — McMaster University | Laboratory charge/discharge cycles of NMC cells at temperatures from −10 to +40 °C, used to calibrate how resistance and voltage sag depend on temperature. |
+| **Battery and Heating Data in Real Driving Cycles** — BMW i3, 70 trips (TU Munich) | Healthy baseline: voltage, current, battery temperature, speed, GPS altitude, ambient temperature, and thermal management signals. Used to calibrate battery heating. Synthetic anomalies and sensor noise will be injected into the final trips. |
+| **LG 18650HG2 Li-ion Battery Data** — McMaster University | Laboratory cycles of an NMC cell at −20 to +40 °C, used to calibrate how resistance and voltage depend on temperature and current. |
+| **NASA PCoE Battery Data Set** | Measured capacity fade and resistance growth during cell aging, used only as relative degradation for the "genuinely degraded cell" scenario. |
+| **Vehicle Energy Dataset (VED)** — 27 EV/PHEV, 4,107 trips | Additional real driving load profiles. |
 
 Channel availability and measurement units must be verified during data preparation.
 LG laboratory characteristics require validation of their applicability and scaling
@@ -115,7 +118,9 @@ is not required for the current page. The backend uses **FastAPI + Uvicorn**.
 - A landing page checks API availability.
 - Two containers, `backend` and `frontend`, are configured with health checks
   and a separate development mode that mounts local source files.
-- Diagnostic logic, dataset processing, models, and the LLM agent are not
+- Dataset download and preparation are implemented in `backend/data/`
+  (see `docs/DATA.md`).
+- Diagnostic logic, models, and the LLM agent are not
   implemented yet. The `/health` response confirms API availability, not
   diagnostic readiness.
 
@@ -129,6 +134,9 @@ backend/                   # Backend Python packages
 ├── data/                  # Loading, normalization, Parquet / DuckDB
 ├── analytics/             # Physical metrics, baseline models, JSON digests
 └── agent/                 # LLM agent, tools, hypotheses, verdict
+docs/
+├── DATA.md                # Datasets, columns, caveats, rebuild commands
+└── SOURCES.md             # Data sources, licenses, citations
 frontend/
 ├── Dockerfile             # Caddy with static files
 ├── Caddyfile              # Static file serving and /api/ proxy to backend
