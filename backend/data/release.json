@@ -1,0 +1,19 @@
+{
+  "version": "data-v1",
+  "url": "https://github.com/ChopiCorr/hackaton26/releases/download/data-v1/datasets.zip",
+  "sha256": "3c8f7b2995e557ee3276425d47f791d5a846a1939a199ef5bbd845a771ffdca7",
+  "files": {
+    "processed/bmw_i3.parquet": 11839627,
+    "processed/bmw_i3_trips.csv": 22227,
+    "processed/lg_hg2/lg_full.parquet": 67136960,
+    "processed/nasa_aging_summary.csv": 6668,
+    "processed/nasa_capacity.csv": 160818,
+    "processed/nasa_impedance.csv": 109784,
+    "processed/ved_ev.parquet": 80109937,
+    "processed/ved_ev_trips.csv": 928055,
+    "sample/ev_trip_sample.csv": 1724538,
+    "raw/weather/weather_veh10_trip2612.csv": 904,
+    "raw/weather/weather_veh455_trip1509.csv": 907,
+    "raw/weather/weather_veh455_trip772.csv": 914
+  }
+}

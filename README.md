@@ -17,6 +17,13 @@ command in a terminal from the project root:
 docker compose -f compose.yaml -f compose.dev.yaml up --build -d --wait
 ```
 
+On the first run, the one-shot `data-setup` service downloads the pinned
+[`data-v1` release](https://github.com/ChopiCorr/hackaton26/releases/tag/data-v1)
+(approximately 128 MB), verifies its SHA-256 checksum, and installs the prepared
+datasets into `data/`. The backend starts only after setup succeeds. Later runs
+reuse the installed version. Caddy and Python run inside Docker; no local
+installation or manual directory creation is required.
+
 Once the services are running, open the [frontend](http://localhost:3000) or
 the [API documentation](http://localhost:8000/docs).
 
@@ -116,8 +123,10 @@ is not required for the current page. The backend uses **FastAPI + Uvicorn**.
 - Analytics, data, and agent directories are ready for further implementation.
 - Only the infrastructure endpoint `GET /health` → `{"status": "ok"}` is implemented.
 - A landing page checks API availability.
-- Two containers, `backend` and `frontend`, are configured with health checks
-  and a separate development mode that mounts local source files.
+- Two long-running services, `backend` and `frontend`, are configured with health
+  checks and a separate development mode that mounts local source files.
+- A one-shot `data-setup` service installs the pinned dataset release before
+  the backend starts. It exits successfully after installing or checking the data.
 - Dataset download and preparation are implemented in `backend/data/`
   (see `docs/DATA.md`).
 - Diagnostic logic, models, and the LLM agent are not
@@ -131,7 +140,7 @@ backend/                   # Backend Python packages
 ├── __init__.py
 ├── Dockerfile             # Python 3.14, dependencies from uv.lock
 ├── api/main.py            # FastAPI: /health, /docs, /openapi.json
-├── data/                  # Loading, normalization, Parquet / DuckDB
+├── data/                  # Release downloader, manifest, and dataset preparation
 ├── analytics/             # Physical metrics, baseline models, JSON digests
 └── agent/                 # LLM agent, tools, hypotheses, verdict
 docs/
@@ -157,13 +166,10 @@ Requires **Docker Engine / Docker Desktop** and **Docker Compose v2.24.0+**
 (or a newer major version). The Docker daemon must be running.
 Local installations of Python, uv, and Node.js are not required for this mode.
 
-You can create the data and output directories in advance from the project root:
-
-```bash
-mkdir -p data artifacts
-```
-
-This step is optional: Compose creates the mounted directories if they do not exist.
+Compose creates the local `data/` and `artifacts/` directories automatically.
+The `data-setup` service has write access to `data/`; the backend has read-only
+access. The setup image uses only Python's standard library and does not install
+the analytics dependencies.
 
 If needed, copy `.env.example` to `.env` and change the host ports.
 The `.env` file is optional; the default ports are 8000 and 3000.
@@ -182,6 +188,11 @@ Once the services are running:
 | http://localhost:3000/api/health | Frontend → Caddy → backend connectivity check |
 | http://localhost:8000/health | Direct API health check |
 | http://localhost:8000/docs | Backend Swagger UI |
+
+Use `docker compose logs -f data-setup` to follow the first download. An
+`Exited (0)` status for `data-setup` is expected: it is a completed preparation
+step, not a continuously running server. If download or validation fails, setup
+exits with an error and Compose does not start the backend.
 
 These URLs use the default ports. Services are exposed only on the host's loopback
 interface. Containers communicate through `backend:8000`, independently of the
@@ -220,6 +231,25 @@ environment built from `uv.lock`, without dependencies from the `dev` group.
 | `data/` | `/app/data` | Read-only |
 | `artifacts/` | `/app/artifacts` | Read/write |
 
+`backend/data/release.json` pins the release version, asset URL, archive SHA-256,
+and expected file sizes. The downloader strips the archive's top-level `data/`
+directory, so files are installed into `data/processed/`, not `data/data/processed/`.
+The archive and extraction staging files are removed after setup.
+
+`data/.release.json` records the completed installation. On later runs, setup
+checks this marker and the expected file sizes without network requests. Missing
+or truncated files trigger a new download. Files are not fully rehashed on every
+startup; use `--force` to restore a release after local modifications:
+
+```bash
+docker compose run --rm data-setup python download_release.py --force
+```
+
+Stop the backend before replacing data it is actively using. To publish a new
+dataset version, update the URL, version, checksum, and file sizes in the tracked
+manifest, then rebuild and run Compose. The release is pinned, not selected via
+`latest`. Existing unrelated files under `data/` are preserved.
+
 Outputs remain on the host after containers are removed. Future data processing
 code will use the `DATA_DIR` and `ARTIFACTS_DIR` environment variables, already
 defined in Compose. Place prepared Parquet files in `data/` and generated files,
@@ -235,6 +265,7 @@ For standard mode:
 
 ```bash
 docker compose ps
+docker compose logs -f data-setup
 docker compose logs -f backend frontend
 docker compose down
 ```
@@ -256,8 +287,17 @@ uv sync
 
 This command creates `.venv` and installs dependencies from `uv.lock`, including
 development tools. Current dependencies include **FastAPI**, **Uvicorn** with
-standard extras for development, **Ruff**, and **pytest**. Analytics and agent
-libraries will be added during implementation.
+standard extras for development, the data processing libraries, **Ruff**, and
+**pytest**. Agent libraries will be added during implementation.
+
+To install the same pinned dataset without Docker, run from the project root:
+
+```bash
+uv run python -m backend.data.download_release
+```
+
+The downloader respects `DATA_DIR` and also accepts `--data-dir`, `--manifest`,
+and `--force`. A public GitHub release is used, so no GitHub CLI or token is needed.
 
 In PyCharm, select the existing interpreter at `.venv/bin/python`:
 **Settings → Python Interpreter → Add Interpreter → Add Local Interpreter**.
@@ -287,7 +327,8 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-Once tests have been added, run them with `uv run pytest`.
+Run the dataset downloader tests with `uv run pytest`. They use small ZIP fixtures
+and a local HTTP server; they do not download the real dataset.
 
 Use English for all project documentation, comments, docstrings, and user-facing text.
 

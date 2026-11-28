@@ -1,8 +1,23 @@
 services:
+  data-setup:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: data-setup
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+    restart: "no"
+
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      target: backend
+    depends_on:
+      data-setup:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     env_file:
