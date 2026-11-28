@@ -1,133 +1,277 @@
 # EV Battery Forensics
 
-Прототип ИИ-агента для глубокой расследовательской диагностики тяговых батарей
-электромобилей. Проект для хакатона, трек **Challenge #2 — «Dr. House is live!»**.
+An AI agent prototype for in-depth forensic diagnosis of electric vehicle
+traction batteries. Built for the hackathon track
+**Challenge #2 — "Dr. House is live!"**.
 
-Система должна находить скрытую первопричину за очевидными, но обманчивыми
-симптомами: сопоставлять разнородные и зашумлённые данные, проверять конкурирующие
-гипотезы и объяснять выводы через физические признаки и историю эксплуатации.
+The system aims to identify hidden root causes behind obvious but misleading
+symptoms by correlating heterogeneous, noisy data, testing competing hypotheses,
+and explaining its findings through physical evidence and operating history.
 
-## Диагностический кейс
+## Quick start
 
-Объект — литий-ионная батарея **NMC** из нескольких модулей и ячеек с жидкостным
-охлаждением.
+Install Docker with Docker Compose and start the Docker daemon. Run the following
+command in a terminal from the project root:
 
-**Симптомы:** падение запаса хода, аварийное ограничение мощности (*Turtle Mode*),
-просадка напряжения и ошибка BMS по конкретной ячейке — например, №14 в модуле №3.
+```bash
+docker compose -f compose.yaml -f compose.dev.yaml up --build -d --wait
+```
 
-**Очевидная, но ложная гипотеза:** ячейка №14 деградировала или вышла из строя,
-поэтому требуется дорогостоящий ремонт батареи.
+Once the services are running, open the [frontend](http://localhost:3000) or
+the [API documentation](http://localhost:8000/docs).
 
-**Заданная скрытая причина демонстрационного сценария:** ячейка физически исправна.
-Подклинивший электромагнитный клапан ухудшает охлаждение третьего модуля, а водитель
-регулярно использует быструю DC-зарядку сразу после затяжного подъёма. Локальный
-перегрев вызывает защитные ограничения BMS, которые в сценарии имитируют
-неисправность ячейки, включая ограничения токов и балансировки.
+## Diagnostic scenario
 
-Это целевой синтетический сценарий, а не установленный результат анализа реальных
-датасетов. Агент должен получить вывод из улик; известная причина сценария не
-должна попадать в его входные данные. Конкретный отказ клапана и поведение BMS
-нужно подтверждать доступными измерениями или явно обозначенными синтетическими
-каналами. При нехватке данных вывод должен оставаться гипотезой.
+The subject is a liquid-cooled **NMC** lithium-ion battery consisting of multiple
+modules and cells.
 
-## Данные
+**Symptoms:** reduced driving range, emergency power limitation (*Turtle Mode*),
+voltage sag, and a BMS error pointing to a specific cell, such as cell #14
+in module #3.
 
-Планируем использовать два открытых датасета общим объёмом около 300 МБ,
-подготовленных для работы через **Parquet и DuckDB**.
+**Obvious but incorrect hypothesis:** cell #14 has degraded or failed, requiring
+an expensive battery repair.
 
-| Датасет | Роль в проекте |
+**Hidden root cause defined for the demo scenario:** the cell is physically healthy.
+A sticking solenoid valve impairs cooling in module #3, while the driver regularly
+uses DC fast charging immediately after a prolonged uphill drive. Local overheating
+triggers BMS protection measures that mimic cell failure in the scenario, including
+current and balancing restrictions.
+
+This is the intended synthetic scenario, not an established finding from the real
+datasets. The agent must infer the root cause from evidence; the known scenario
+ground truth must not appear in its inputs. The specific valve failure and BMS
+behavior must be supported by available measurements or explicitly identified
+synthetic channels. When evidence is insufficient, the conclusion must remain
+a hypothesis.
+
+## Data
+
+We plan to use two public datasets, totaling approximately 300 MB, prepared
+for analysis with **Parquet and DuckDB**.
+
+| Dataset | Role in the project |
 | --- | --- |
-| **Battery and Heating Data in Real Driving Cycles** — BMW i3, 72 поездки | База нормального поведения: напряжение, ток, температура, скорость, высота GPS, температура воздуха и доступные сигналы терморегуляции. В последние поездки планируется внедрять синтетическую аномалию и шум датчиков. |
-| **LG 18650HG2 Li-ion Battery Data** — McMaster University | Лабораторные циклы заряда и разряда NMC-ячеек при температурах от −10 до +40 °C для калибровки зависимости сопротивления и просадки напряжения от температуры. |
+| **Battery and Heating Data in Real Driving Cycles** — BMW i3, 72 trips | Healthy baseline: voltage, current, temperature, speed, GPS altitude, ambient temperature, and available thermal management signals. Synthetic anomalies and sensor noise will be injected into the final trips. |
+| **LG 18650HG2 Li-ion Battery Data** — McMaster University | Laboratory charge/discharge cycles of NMC cells at temperatures from −10 to +40 °C, used to calibrate how resistance and voltage sag depend on temperature. |
 
-Наличие конкретных каналов и единицы измерения проверяются при подготовке данных.
-Лабораторные характеристики LG требуют проверки применимости и масштабирования
-перед использованием для батареи BMW.
+Channel availability and measurement units must be verified during data preparation.
+LG laboratory characteristics require validation of their applicability and scaling
+before being used for the BMW battery.
 
-Большие датасеты хранятся локально в корневом `data/`, результаты обработки —
-в `artifacts/`. Оба каталога исключены из Git. Пакет `backend/data/` содержит код
-работы с данными, а не сами датасеты.
+Large datasets are stored locally in the root-level `data/` directory; processing
+outputs go into `artifacts/`. Both directories are excluded from Git.
+The `backend/data/` package contains data handling code, not the datasets themselves.
 
-## Архитектура
+## Architecture
 
-**Сырые CSV, Parquet и временные ряды не передаются напрямую в LLM.
-Веса LLM не дообучаются на числовых измерениях.**
+**Raw CSV files, Parquet files, and time series are not passed directly to the LLM.
+LLM weights are not fine-tuned on numerical measurements.**
 
 ```text
-BMW i3 + LG → Parquet / DuckDB → аналитическое ядро
-                                      ↕ компактные JSON-улики / вызовы инструментов
-                                  LLM-агент
+BMW i3 + LG → Parquet / DuckDB → Analytics core
+                                      ↕ Compact JSON evidence / tool calls
+                                  LLM agent
                                       ↓
-                              API → интерфейс
+                                API → Frontend
 ```
 
-### 1. Аналитическое и ML-ядро
+### 1. Analytics and ML core
 
-Планируемый стек: Python, Pandas/DuckDB, Scikit-learn/LightGBM.
+Planned stack: Python, Pandas/DuckDB, Scikit-learn/LightGBM.
 
-- Строит модель нормального поведения на основе BMW и LG.
-- Рассчитывает физические признаки: внутреннее сопротивление `R_int`, скорость
-  нагрева `dT/dt`, связь аномалий с набором высоты и мощностью зарядки.
-- Сопоставляет аномальные эпизоды с историей и нормальным поведением.
-- Возвращает компактные JSON-дайджесты с источниками, временными интервалами,
-  единицами измерения и ограничениями достоверности.
+- Builds a healthy baseline model using BMW and LG data.
+- Computes physical features: internal resistance `R_int`, heating rate `dT/dt`,
+  and associations between anomalies, elevation gain, and charging power.
+- Compares anomalous episodes against operating history and the healthy baseline.
+- Returns compact JSON digests with sources, time intervals, measurement units,
+  and confidence limitations.
 
-### 2. ИИ-агент «Доктор Хаус»
+### 2. "Dr. House" AI agent
 
-Планируемый подход: LLM с вызовом инструментов, оркестрация через LangGraph.
+Planned approach: an LLM with tool calling, orchestrated through LangGraph.
 
-- Вызывает `get_trip_anomalies`, `check_cell_health`,
+- Calls `get_trip_anomalies`, `check_cell_health`,
   `correlate_external_factors`, `compare_with_history`.
-- Проверяет минимум три гипотезы: очевидную неисправность ячейки, системную
-  неисправность охлаждения и внешний режим эксплуатации.
-- Ищет как подтверждающие, так и опровергающие признаки.
-- Опровергает ложные гипотезы на основе физики и истории поездок.
-- Формирует пошаговый вердикт с привязкой к уликам и отмечает нехватку данных.
+- Tests at least three hypotheses: the obvious cell failure, a systemic cooling
+  failure, and external operating conditions.
+- Searches for both supporting and contradicting evidence.
+- Refutes incorrect hypotheses using physics and trip history.
+- Produces a step-by-step verdict linked to evidence and identifies missing data.
 
-### 3. Интерфейс
+### 3. User interface
 
-Показывает симптомы, гипотезы, цепочку расследования, таймкоды и графики,
-подтверждающие итоговый вывод. Конкретные фронтенд-фреймворк и API-фреймворк
-пока не выбраны.
+The planned interface displays symptoms, hypotheses, the investigation timeline,
+timestamps, and charts supporting the final conclusion.
 
-## Структура проекта
+Currently, Caddy serves a static HTML/JavaScript page that checks API connectivity
+through `/api/health`. A frontend framework has not been selected yet; Node.js
+is not required for the current page. The backend uses **FastAPI + Uvicorn**.
+
+## Current status
+
+- Analytics, data, and agent directories are ready for further implementation.
+- Only the infrastructure endpoint `GET /health` → `{"status": "ok"}` is implemented.
+- A landing page checks API availability.
+- Two containers, `backend` and `frontend`, are configured with health checks
+  and a separate development mode that mounts local source files.
+- Diagnostic logic, dataset processing, models, and the LLM agent are not
+  implemented yet. The `/health` response confirms API availability, not
+  diagnostic readiness.
+
+## Project structure
 
 ```text
-backend/                   # Python-пакеты бэкенда
+backend/                   # Backend Python packages
 ├── __init__.py
-├── api/                   # API для взаимодействия с фронтендом
-├── data/                  # Загрузка, нормализация, Parquet / DuckDB
-├── analytics/             # Физические метрики, модели нормы, JSON-дайджесты
-└── agent/                 # LLM-агент, инструменты, гипотезы, вердикт
+├── Dockerfile             # Python 3.14, dependencies from uv.lock
+├── api/main.py            # FastAPI: /health, /docs, /openapi.json
+├── data/                  # Loading, normalization, Parquet / DuckDB
+├── analytics/             # Physical metrics, baseline models, JSON digests
+└── agent/                 # LLM agent, tools, hypotheses, verdict
 frontend/
-├── src/                   # Исходный код интерфейса
-└── public/                # Статические ресурсы
+├── Dockerfile             # Caddy with static files
+├── Caddyfile              # Static file serving and /api/ proxy to backend
+├── src/main.js            # API availability check
+└── public/index.html      # Landing page
+compose.yaml               # Standard run with source code baked into images
+compose.dev.yaml           # Development override with local source mounts
+.dockerignore              # Build context exclusions
+.env.example               # Example local configuration
 .python-version            # Python 3.14
-pyproject.toml             # Настройки Python-проекта и зависимости
-uv.lock                    # Зафиксированные версии зависимостей
+pyproject.toml             # Python project configuration and dependencies
+uv.lock                    # Locked dependency versions
 ```
 
-Текущее состояние — начальный каркас. Пакеты бэкенда содержат только пустые
-`__init__.py`, каталоги фронтенда — `.gitkeep` для сохранения в Git.
-Аналитика, агент, API и интерфейс ещё не реализованы. Корневой `main.py` —
-исходный пример PyCharm, а не точка запуска приложения.
+## Running the project with Docker
 
-## Настройка окружения
+Requires **Docker Engine / Docker Desktop** and **Docker Compose v2.24.0+**
+(or a newer major version). The Docker daemon must be running.
+Local installations of Python, uv, and Node.js are not required for this mode.
 
-Требуются **Python 3.14** и **uv**. Из корня репозитория:
+You can create the data and output directories in advance from the project root:
+
+```bash
+mkdir -p data artifacts
+```
+
+This step is optional: Compose creates the mounted directories if they do not exist.
+
+If needed, copy `.env.example` to `.env` and change the host ports.
+The `.env` file is optional; the default ports are 8000 and 3000.
+
+Standard run with source code baked into the images:
+
+```bash
+docker compose up --build -d --wait
+```
+
+Once the services are running:
+
+| URL | Purpose |
+| --- | --- |
+| http://localhost:3000 | Landing page with an API availability check |
+| http://localhost:3000/api/health | Frontend → Caddy → backend connectivity check |
+| http://localhost:8000/health | Direct API health check |
+| http://localhost:8000/docs | Backend Swagger UI |
+
+These URLs use the default ports. Services are exposed only on the host's loopback
+interface. Containers communicate through `backend:8000`, independently of the
+host-side `BACKEND_PORT`. The browser requests the relative URL `/api/health`;
+Caddy uses `handle_path` to strip the `/api` prefix and forward the request
+to the backend. CORS is not required for this setup.
+
+For local development, Caddy listens for HTTP on port 80 inside the container.
+HTTPS and a domain name are not required. The `/healthz` endpoint checks Caddy
+availability; `/api/health` also checks backend availability through the proxy.
+
+DuckDB will run as a library inside the backend. There are currently no separate
+database, queue, or LLM containers. An LLM API key is not required to start the project.
+
+### Development mode
+
+```bash
+docker compose -f compose.yaml -f compose.dev.yaml up --build -d --wait
+```
+
+- Changes in `backend/` automatically restart Uvicorn.
+- HTML and JavaScript changes appear after refreshing the browser page.
+- After changing `frontend/Caddyfile`, restart the frontend:
+  `docker compose -f compose.yaml -f compose.dev.yaml restart frontend`.
+- After changing dependencies, update `uv.lock` using `uv add ...` and rerun
+  the startup command with `--build`.
+
+`compose.dev.yaml` extends the main file and is not intended to run on its own.
+The local `.venv` is not mounted into the container: the container has its own
+environment built from `uv.lock`, without dependencies from the `dev` group.
+
+### Data and configuration
+
+| Local path | Path inside the backend container | Access |
+| --- | --- | --- |
+| `data/` | `/app/data` | Read-only |
+| `artifacts/` | `/app/artifacts` | Read/write |
+
+Outputs remain on the host after containers are removed. Future data processing
+code will use the `DATA_DIR` and `ARTIFACTS_DIR` environment variables, already
+defined in Compose. Place prepared Parquet files in `data/` and generated files,
+including writable DuckDB databases, in `artifacts/`.
+
+The local `.env` file supplies environment variables to the backend. Secrets,
+datasets, artifacts, and the local Python environment are excluded from the
+Docker build context.
+
+### Managing containers
+
+For standard mode:
+
+```bash
+docker compose ps
+docker compose logs -f backend frontend
+docker compose down
+```
+
+For development mode, use the same commands with both files, for example:
+
+```bash
+docker compose -f compose.yaml -f compose.dev.yaml logs -f backend frontend
+docker compose -f compose.yaml -f compose.dev.yaml down
+```
+
+## Local Python development and PyCharm
+
+Requires **Python 3.14** and **uv**. From the project root:
 
 ```bash
 uv sync
 ```
 
-Команда создаёт `.venv` и устанавливает зависимости из `uv.lock`, включая
-инструменты разработки. Сейчас подключены только **Ruff** и **pytest**;
-библиотеки аналитики, агента и API будут добавляться при реализации.
+This command creates `.venv` and installs dependencies from `uv.lock`, including
+development tools. Current dependencies include **FastAPI**, **Uvicorn** with
+standard extras for development, **Ruff**, and **pytest**. Analytics and agent
+libraries will be added during implementation.
 
-В PyCharm выберите существующий интерпретатор `.venv/bin/python`:
+In PyCharm, select the existing interpreter at `.venv/bin/python`:
 **Settings → Python Interpreter → Add Interpreter → Add Local Interpreter**.
 
-Проверка окружения и стиля:
+To start the API from a terminal:
+
+```bash
+uv run uvicorn backend.api.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+To debug in PyCharm, create a Python run configuration using the `uvicorn` module,
+the arguments `backend.api.main:app --host 127.0.0.1 --port 8000`, and the repository
+root as the working directory. The `--reload` flag is not needed for debugging.
+Before starting the local API, stop the containerized backend if it occupies
+the same port. For future local data processing, set `DATA_DIR=./data`
+and `ARTIFACTS_DIR=./artifacts`.
+
+The containerized frontend is configured to reach the containerized backend.
+When running the backend separately in PyCharm, access it directly through
+`/health` and `/docs`.
+
+Check the environment and code style:
 
 ```bash
 uv run python --version
@@ -135,15 +279,15 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-После появления тестов они запускаются командой `uv run pytest`.
-Команды запуска сервера и интерфейса будут добавлены вместе с реализацией.
-Зависимости фронтенда будут настраиваться отдельно в `frontend/`.
+Once tests have been added, run them with `uv run pytest`.
 
-## Критерии хакатона
+Use English for all project documentation, comments, docstrings, and user-facing text.
 
-| Критерий | Вес | Как проект должен его раскрывать |
+## Hackathon evaluation criteria
+
+| Criterion | Weight | How the project should address it |
 | --- | --- | --- |
-| Точность нахождения скрытой причины | 35% | Восстановление причинной цепочки из измерений и истории эксплуатации |
-| Преодоление когнитивной предвзятости | 25% | Проверка альтернатив и доказательное опровержение очевидной версии |
-| Объяснимость | 20% | Пошаговая цепочка улик, таймкоды и графики |
-| Техническая реализация | 20% | Рабочий прототип с разделением аналитики и LLM-расследования |
+| Root cause accuracy | 35% | Reconstruct the causal chain from measurements and operating history |
+| Overcoming cognitive bias | 25% | Test alternatives and refute the obvious hypothesis with evidence |
+| Explainability | 20% | Provide a step-by-step evidence chain, timestamps, and charts |
+| Technical implementation | 20% | Deliver a working prototype with separate analytics and LLM investigation layers |

@@ -1,0 +1,21 @@
+# Merge explicitly with compose.yaml; this file is not standalone.
+services:
+  backend:
+    command:
+      - uvicorn
+      - backend.api.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      - --reload-dir
+      - /app/backend
+    volumes:
+      - ./backend:/app/backend
+
+  frontend:
+    volumes:
+      - ./frontend/public:/srv/public:ro
+      - ./frontend/src:/srv/src:ro
+      - ./frontend/Caddyfile:/etc/caddy/Caddyfile:ro
