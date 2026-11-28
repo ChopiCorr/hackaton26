@@ -88,26 +88,56 @@ BMW i3 + LG → Parquet / DuckDB → Analytics core
 
 ### 1. Analytics and ML core
 
-Planned stack: Python, Pandas/DuckDB, Scikit-learn/LightGBM.
+Stack: Python, pandas/DuckDB, NumPy, scikit-learn (`backend/analytics/`).
 
-- Builds a healthy baseline model using BMW and LG data.
-- Computes physical features: internal resistance `R_int`, heating rate `dT/dt`,
-  and associations between anomalies, elevation gain, and charging power.
-- Compares anomalous episodes against operating history and the healthy baseline.
-- Returns compact JSON digests with sources, time intervals, measurement units,
-  and confidence limitations.
+- **Healthy-cell model** (`cell_model.py`): internal resistance `R(T)` fitted with an
+  Arrhenius law on LG 18650HG2 HPPC pulses, `OCV(SOC)` from the C/20 discharge, and
+  the NASA PCoE aged-cell signature as the degradation reference.
+- **Synthetic scenario** (`scenario.py`): real BMW i3 drive cycles replayed through a
+  96-cell, 6-module digital twin with charging sessions, BMS logic, sensor noise and
+  one injected fault. All module and cell channels are synthetic and labelled so.
+- **Healthy-baseline ML model** (`ml_baseline.py`): a scikit-learn
+  `GradientBoostingRegressor` predicts each module's temperature rise per event from
+  the causes of heating only (I²t, RMS current, duration, ambient and coolant-inlet
+  temperature, start temperature, SOC, elevation gain, event type). It is trained on
+  the vehicle's own history older than 30 days before the workshop visit, without
+  module ids or the fault date. Valve command and coolant outlet are excluded because
+  they react to temperature. Hold-out metrics (R², MAE vs a naive mean) are reported
+  with every tool result. The residual *measured − predicted* is the heating anomaly
+  in kelvin.
+- **Anomaly detector** (`ml_baseline.py`): a scikit-learn `IsolationForest` on
+  one-sided deviations from healthy medians (heating residual, excess over other
+  modules, coolant pickup, worst cell deviation). It flags anomalous (event, module)
+  pairs without labels, and the start of a run of anomalies dates the onset.
+- **Physical features** (`tools.py`): `R_int` at 25 °C from current steps,
+  separation of SOC offset from resistance growth, heating per kA²·s relative to the
+  other modules, coolant pickup ratio, change points, Spearman correlations with
+  elevation gain, charging power and weather, like-for-like routes before/after.
+- Every tool returns a compact JSON digest with sources, time intervals, units,
+  limitations and the ML model card.
+
+Train the ML models and print their metrics:
+
+```bash
+uv run python -m backend.analytics.ml_baseline
+```
 
 ### 2. "Dr. House" AI agent
 
-Planned approach: an LLM with tool calling, orchestrated through LangGraph.
+An LLM with tool calling in a hand-written loop (`backend/agent/`), so every step is
+recorded in an investigation trace. The model is GLM 5.3 Flash, called through an
+OpenAI-compatible API (`LLM_BASE_URL`, `LLM_MODEL`, key in `.env`).
 
 - Calls `get_trip_anomalies`, `check_cell_health`,
   `correlate_external_factors`, `compare_with_history`.
 - Tests at least three hypotheses: the obvious cell failure, a systemic cooling
-  failure, and external operating conditions.
+  failure, and external operating conditions. A verdict without them is sent back.
 - Searches for both supporting and contradicting evidence.
-- Refutes incorrect hypotheses using physics and trip history.
-- Produces a step-by-step verdict linked to evidence and identifies missing data.
+- Refutes incorrect hypotheses using physics, the ML baseline and trip history.
+- Produces a step-by-step verdict (JSON schema in `docs/API.md`) linked to evidence
+  and identifies missing data.
+- `python -m backend.agent.cli --effort low --evaluate` runs one investigation and
+  scores it against the hidden answer key; `--smoke` is a cheap connectivity test.
 
 ### 3. User interface
 
@@ -120,8 +150,14 @@ is not required for the current page. The backend uses **FastAPI + Uvicorn**.
 
 ## Current status
 
-- Analytics, data, and agent directories are ready for further implementation.
-- Only the infrastructure endpoint `GET /health` → `{"status": "ok"}` is implemented.
+- Synthetic fault scenario (`backend/analytics/scenario.py`), healthy-cell model
+  calibrated on LG/NASA data, scikit-learn healthy-baseline model and anomaly
+  detector (`backend/analytics/ml_baseline.py`), and four evidence tools
+  (`backend/analytics/tools.py`).
+- Dr. House LLM agent (`backend/agent/`) on GLM 5.3 Flash through an
+  OpenAI-compatible API; run it with `python -m backend.agent.cli --effort low --evaluate`.
+- HTTP API for the frontend: case, investigations (background runs with a live
+  trace), chart series and tools. Contract: [`docs/API.md`](docs/API.md).
 - A landing page checks API availability.
 - Two long-running services, `backend` and `frontend`, are configured with health
   checks and a separate development mode that mounts local source files.
@@ -129,9 +165,6 @@ is not required for the current page. The backend uses **FastAPI + Uvicorn**.
   the backend starts. It exits successfully after installing or checking the data.
 - Dataset download and preparation are implemented in `backend/data/`
   (see `docs/DATA.md`).
-- Diagnostic logic, models, and the LLM agent are not
-  implemented yet. The `/health` response confirms API availability, not
-  diagnostic readiness.
 
 ## Project structure
 

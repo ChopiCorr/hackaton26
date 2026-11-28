@@ -3,12 +3,17 @@ name = "hackaton26"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
+    "duckdb>=2.0.1",
     "fastapi>=0.165.0",
+    "joblib>=1.6.0",
+    "numpy>=2.5.5",
+    "openai>=3.60.0",
     "openpyxl>=3.1.5",
     "pandas>=3.1.1",
     "py7zr>=1.1.4",
     "pyarrow>=26.0.1",
     "requests>=2.34.2",
+    "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
     "uvicorn[standard]>=0.55.0",
 ]
@@ -22,3 +27,4 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+filterwarnings = ["ignore:Mean of empty slice:RuntimeWarning", "ignore:All-NaN slice encountered:RuntimeWarning"]
