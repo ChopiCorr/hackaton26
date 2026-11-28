@@ -141,13 +141,15 @@ OpenAI-compatible API (`LLM_BASE_URL`, `LLM_MODEL`, key in `.env`).
 
 ### 3. User interface
 
-The planned interface displays symptoms, hypotheses, the investigation timeline,
-timestamps, and charts supporting the final conclusion.
+The React workspace shows the workshop case, event telemetry, healthy-baseline
+comparisons and BMS codes. Open **Event log** to inspect a trip or charge.
+**Investigations** loads saved agent reports from the backend and polls active
+runs. Starting a new run requires a configured LLM API key in the backend.
+When the run history is empty, telemetry and baseline analysis remain available.
 
-Currently, Caddy serves a static HTML/JavaScript page that checks API connectivity
-through `/api/health`. A frontend framework has not been selected yet; Node.js
-is not required for the current page. The backend uses **FastAPI + Uvicorn**.
-
+Vite serves the UI in development. In the standard image Caddy serves the
+compiled React assets. Both expose the FastAPI backend under the same
+relative `/api` prefix.
 ## Current status
 
 - Synthetic fault scenario (`backend/analytics/scenario.py`), healthy-cell model
@@ -158,7 +160,7 @@ is not required for the current page. The backend uses **FastAPI + Uvicorn**.
   OpenAI-compatible API; run it with `python -m backend.agent.cli --effort low --evaluate`.
 - HTTP API for the frontend: case, investigations (background runs with a live
   trace), chart series and tools. Contract: [`docs/API.md`](docs/API.md).
-- A landing page checks API availability.
+- A React dashboard displays case evidence and agent investigations.
 - Two long-running services, `backend` and `frontend`, are configured with health
   checks and a separate development mode that mounts local source files.
 - A one-shot `data-setup` service installs the pinned dataset release before
@@ -180,10 +182,10 @@ docs/
 ├── DATA.md                # Datasets, columns, caveats, rebuild commands
 └── SOURCES.md             # Data sources, licenses, citations
 frontend/
-├── Dockerfile             # Caddy with static files
+├── Dockerfile             # Node build and Caddy runtime
 ├── Caddyfile              # Static file serving and /api/ proxy to backend
-├── src/main.js            # API availability check
-└── public/index.html      # Landing page
+├── src/main.jsx           # React workspace entry
+└── index.html             # Vite HTML entry
 compose.yaml               # Standard run with source code baked into images
 compose.dev.yaml           # Development override with local source mounts
 .dockerignore              # Build context exclusions
@@ -217,7 +219,7 @@ Once the services are running:
 
 | URL | Purpose |
 | --- | --- |
-| http://localhost:3000 | Landing page with an API availability check |
+| http://localhost:3000 | React diagnostic workspace |
 | http://localhost:3000/api/health | Frontend → Caddy → backend connectivity check |
 | http://localhost:8000/health | Direct API health check |
 | http://localhost:8000/docs | Backend Swagger UI |
@@ -233,7 +235,7 @@ host-side `BACKEND_PORT`. The browser requests the relative URL `/api/health`;
 Caddy uses `handle_path` to strip the `/api` prefix and forward the request
 to the backend. CORS is not required for this setup.
 
-For local development, Caddy listens for HTTP on port 80 inside the container.
+In the standard image, Caddy listens for HTTP on port 80 inside the container.
 HTTPS and a domain name are not required. The `/healthz` endpoint checks Caddy
 availability; `/api/health` also checks backend availability through the proxy.
 
@@ -247,9 +249,9 @@ docker compose -f compose.yaml -f compose.dev.yaml up --build -d --wait
 ```
 
 - Changes in `backend/` automatically restart Uvicorn.
-- HTML and JavaScript changes appear after refreshing the browser page.
-- After changing `frontend/Caddyfile`, restart the frontend:
-  `docker compose -f compose.yaml -f compose.dev.yaml restart frontend`.
+- Vite reloads the UI when frontend source files change.
+- After changing frontend dependencies, rebuild the development service:
+  `docker compose -f compose.yaml -f compose.dev.yaml up --build -d frontend`.
 - After changing dependencies, update `uv.lock` using `uv add ...` and rerun
   the startup command with `--build`.
 
