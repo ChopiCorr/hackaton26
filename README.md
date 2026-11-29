@@ -168,7 +168,10 @@ seconds only, select by trip. BMW row exports are validated and prepared for cha
 Agent runs use full BMS exports and are associated with the uploaded file.
 
 The React workspace shows the workshop case, event telemetry, healthy-baseline
-comparisons and BMS codes. Open **Event log** to inspect a trip or charge.
+comparisons and BMS codes. **Overview** keeps the whole-file summary and previews
+the five latest sessions. Open **Event log** to filter the full session list, then
+choose **Analyze** to view a session's measurements and diagnostic codes. Charts
+are displayed only after a session is selected.
 **Investigations** loads saved agent reports from the backend and polls active
 runs. Starting a new run requires a configured LLM API key in the backend.
 When the run history is empty, telemetry and baseline analysis remain available.

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
+  ArrowLeft,
   CalendarDays,
   ChevronRight,
   CircuitBoard,
@@ -18,9 +19,9 @@ import {
   TriangleAlert,
   Waypoints,
 } from "lucide-react";
-import { useData, fmtDate, eventNames } from "./data";
+import { fmtDate, eventNames } from "./data";
 import { ImportLog } from "./ImportLog";
-import { timeLabel } from "./log";
+import { millis, timeLabel } from "./log";
 import { Telemetry } from "./Telemetry";
 import { Investigations } from "./Investigations";
 import "./style.css";
@@ -45,7 +46,17 @@ function Metric({ icon: Icon, label, value, unit, detail, tone }) {
     </article>
   );
 }
-function EventLog({ data, inspect }) {
+function sessionDuration(event) {
+  const seconds = Math.round((millis(event.end) - millis(event.start)) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  return seconds < 60
+    ? seconds + " s"
+    : Math.floor(seconds / 60) +
+        " min" +
+        (seconds % 60 ? " " + (seconds % 60) + " s" : "");
+}
+
+function EventLog({ data, inspect, preview = false, openAll }) {
   const [filter, setFilter] = useState("all"),
     [dtcOnly, toggle] = useState(false);
   const rows = data.events
@@ -54,53 +65,104 @@ function EventLog({ data, inspect }) {
         (filter === "all" || e.type === filter) &&
         (!dtcOnly || e.dtc_codes.length),
     )
-    .reverse();
+    .sort((a, b) => millis(b.start) - millis(a.start));
+  const shown = preview ? rows.slice(0, 5) : rows;
   return (
-    <section className="card report">
+    <section className="card report session-list">
       <div className="card-head">
-        <h2>Recorded events</h2>
-        <ListFilter size={20} />
+        <div>
+          <div className="eyebrow">
+            <ListTree size={15} /> EVENT LOG
+          </div>
+          <h2>
+            {preview ? "Choose a session to explore" : "Recorded sessions"}
+          </h2>
+        </div>
+        {preview ? (
+          <button onClick={openAll}>
+            View all sessions <ChevronRight size={16} />
+          </button>
+        ) : (
+          <ListFilter size={20} />
+        )}
       </div>
-      <div className="controls">
-        <select
-          aria-label="Event type"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        >
-          <option value="all">All event types</option>
-          {Object.entries(eventNames).map(([k, v]) => (
-            <option key={k} value={k}>
-              {v}
-            </option>
-          ))}
-        </select>
-        <label>
-          <input
-            type="checkbox"
-            checked={dtcOnly}
-            onChange={(e) => toggle(e.target.checked)}
-          />{" "}
-          With diagnostic codes
-        </label>
-      </div>
+      <p className="session-intro">
+        {preview
+          ? "Start with a drive or charge, then inspect its measurements and diagnostic signals. Latest sessions shown first."
+          : "Select a drive or charge to open its charts and analysis. Latest sessions shown first."}
+      </p>
+      {!preview && (
+        <div className="controls">
+          <select
+            aria-label="Event type"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          >
+            <option value="all">All event types</option>
+            {Object.entries(eventNames).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <label>
+            <input
+              type="checkbox"
+              checked={dtcOnly}
+              onChange={(e) => toggle(e.target.checked)}
+            />{" "}
+            With diagnostic codes
+          </label>
+        </div>
+      )}
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              {["Event", "Start", "Activity", "Codes", "Telemetry"].map((t) => (
+              {[
+                "Session",
+                "Start",
+                "Activity",
+                "Duration",
+                "Diagnostics",
+                "",
+              ].map((t) => (
                 <th key={t}>{t}</th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {rows.map((e) => (
+            {shown.map((e) => (
               <tr key={e.event_id}>
                 <td className="mono">{e.event_id}</td>
                 <td>{timeLabel(e.start)}</td>
-                <td>{eventNames[e.type]}</td>
-                <td>{e.dtc_codes.join(", ") || "—"}</td>
                 <td>
-                  <button onClick={() => inspect(e.event_id)}>Inspect</button>
+                  <span className={"session-type type-" + e.type}>
+                    {eventNames[e.type] || e.type}
+                  </span>
+                </td>
+                <td className="session-duration">{sessionDuration(e)}</td>
+                <td>
+                  <span
+                    title={e.dtc_codes.join(", ")}
+                    className={
+                      e.dtc_codes.length ? "session-alert" : "session-clear"
+                    }
+                  >
+                    {e.dtc_codes.length
+                      ? e.dtc_codes.length +
+                        " code" +
+                        (e.dtc_codes.length === 1 ? "" : "s")
+                      : "No codes"}
+                  </span>
+                </td>
+                <td>
+                  <button
+                    aria-label={"Analyze session " + e.event_id}
+                    onClick={() => inspect(e.event_id)}
+                  >
+                    Analyze <ChevronRight size={15} />
+                  </button>
                 </td>
               </tr>
             ))}
@@ -119,9 +181,17 @@ const codeNames = {
   POWER_LIMIT_ACTIVE: "Driving power limited",
 };
 
-function DiagnosticSignals({ counts, changePage, hasFaultLog }) {
+function DiagnosticSignals({
+  counts = {},
+  changePage,
+  hasFaultLog,
+  sessionCodes,
+}) {
   const [help, setHelp] = useState(false);
-  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  const session = !!sessionCodes;
+  const entries = session
+    ? sessionCodes.map((code) => [code, null])
+    : Object.entries(counts).sort((a, b) => b[1] - a[1]);
   return (
     <section className="card codes">
       <div className="eyebrow">
@@ -149,9 +219,11 @@ function DiagnosticSignals({ counts, changePage, hasFaultLog }) {
         {help && (
           <div id="signals-tip" role="tooltip">
             The battery management system (BMS) records unusual readings and
-            protective actions. Counts show how often each signal occurred in
-            the whole file. Inspect the measurements around an event to
-            investigate its cause.
+            protective actions.{" "}
+            {session
+              ? "These codes are associated with the selected session."
+              : "Counts show how often each signal occurred in the whole file."}{" "}
+            Inspect the measurements around an event to investigate its cause.
           </div>
         )}
       </div>
@@ -161,24 +233,29 @@ function DiagnosticSignals({ counts, changePage, hasFaultLog }) {
             <span>
               {codeNames[code] || code.replaceAll("_", " ").toLowerCase()}
             </span>
-            <b>{n}</b>
+            {!session && <b>{n}</b>}
           </div>
-          <div className="bar">
-            <i
-              style={{ width: (100 * n) / Math.max(1, entries[0][1]) + "%" }}
-            />
-          </div>
+          {!session && (
+            <div className="bar">
+              <i
+                style={{ width: (100 * n) / Math.max(1, entries[0][1]) + "%" }}
+              />
+            </div>
+          )}
         </div>
       ))}
       {!entries.length && (
         <p>
           {hasFaultLog
-            ? "No diagnostic codes recorded."
+            ? session
+              ? "No diagnostic codes recorded for this session."
+              : "No diagnostic codes recorded."
             : "This file contains measurements only."}
         </p>
       )}
       <button className="text-btn" onClick={() => changePage("Event log")}>
-        Inspect event log <ListTree size={15} />
+        {session ? "Back to sessions" : "Inspect event log"}{" "}
+        <ListTree size={15} />
       </button>
     </section>
   );
@@ -187,23 +264,22 @@ function Workspace({ log, onReplace }) {
   const [page, setPage] = useState("Overview"),
     [day, setDay] = useState(""),
     [selected, select] = useState("");
-  const health = useData("health");
   const counts = log.counts,
     events = log.events;
   const visible = events.filter((e) => !day || e.days.includes(day));
-  const id = visible.some((e) => e.event_id === selected)
-    ? selected
-    : visible[0]?.event_id;
+  const activeEvent = visible.find((e) => e.event_id === selected);
   const flag = log.flag;
   function inspect(event) {
     if (!visible.some((e) => e.event_id === event)) setDay("");
     select(event);
-    setPage("Overview");
-    requestAnimationFrame(() =>
-      document
-        .querySelector(".chart-card")
-        ?.scrollIntoView({ block: "center" }),
-    );
+    setPage("Event log");
+    window.scrollTo(0, 0);
+  }
+  function openSessions() {
+    select("");
+    setDay("");
+    setPage("Event log");
+    window.scrollTo(0, 0);
   }
   const numDtcs = Object.values(counts).reduce((a, b) => a + b, 0);
   return (
@@ -229,6 +305,7 @@ function Workspace({ log, onReplace }) {
               aria-current={page === p ? "page" : undefined}
               onClick={() => {
                 setPage(p);
+                if (p === "Event log") select("");
                 window.scrollTo(0, 0);
               }}
             >
@@ -248,6 +325,12 @@ function Workspace({ log, onReplace }) {
           {log.name}
           <ChevronRight size={13} />
           {page}
+          {page === "Event log" && activeEvent && (
+            <>
+              <ChevronRight size={13} />
+              {activeEvent.event_id}
+            </>
+          )}
         </div>
         <div className="heading">
           <div>
@@ -258,7 +341,7 @@ function Workspace({ log, onReplace }) {
             </p>
           </div>
         </div>
-        {page !== "Investigations" && (
+        {page === "Event log" && (
           <div className="day-filter">
             <CalendarDays size={17} />
             <label>
@@ -287,14 +370,57 @@ function Workspace({ log, onReplace }) {
           </div>
         )}
         {page === "Investigations" ? (
-          <Investigations
-            log={log}
-            health={health.data}
-            openEvent={inspect}
-            events={events}
-          />
+          <Investigations log={log} openEvent={inspect} events={events} />
         ) : page === "Event log" ? (
-          <EventLog data={{ events: visible }} inspect={inspect} />
+          <>
+            <div hidden={!!activeEvent}>
+              <EventLog data={{ events: visible }} inspect={inspect} />
+            </div>
+            {activeEvent && (
+              <>
+                <section className="card report session-detail">
+                  <button className="text-btn" onClick={() => select("")}>
+                    <ArrowLeft size={16} /> Back to sessions
+                  </button>
+                  <div className="session-detail-heading">
+                    <div>
+                      <div className="eyebrow">SESSION ANALYSIS</div>
+                      <h2>
+                        {activeEvent.event_id}{" "}
+                        <span
+                          className={"session-type type-" + activeEvent.type}
+                        >
+                          {eventNames[activeEvent.type] || activeEvent.type}
+                        </span>
+                      </h2>
+                      <p>
+                        {timeLabel(activeEvent.start)} —{" "}
+                        {timeLabel(activeEvent.end)}
+                      </p>
+                    </div>
+                    <div className="session-duration">
+                      <strong>{sessionDuration(activeEvent)}</strong>
+                      <small>Recorded duration</small>
+                    </div>
+                  </div>
+                </section>
+                <div className="analysis-layout">
+                  <Telemetry
+                    key={activeEvent.event_id}
+                    log={log}
+                    day={day}
+                    id={activeEvent.event_id}
+                    focus={flag?.module || 1}
+                  />
+                  <DiagnosticSignals
+                    hasFaultLog={!!log.caseId}
+                    sessionCodes={activeEvent.dtc_codes}
+                    changePage={() => select("")}
+                  />
+                </div>
+              </>
+            )}
+          </>
         ) : (
           <>
             <section className="case-banner">
@@ -352,26 +478,22 @@ function Workspace({ log, onReplace }) {
               <Metric
                 icon={Waypoints}
                 label="Operating history"
-                value={visible.length}
-                unit={visible.length === 1 ? "event" : "events"}
-                detail={
-                  day ? "On the selected day" : "Across the complete file"
-                }
+                value={events.length}
+                unit={events.length === 1 ? "event" : "events"}
+                detail="Across the complete file"
               />
             </div>
             <div className="analysis-layout">
-              <Telemetry
-                log={log}
-                events={visible}
-                day={day}
-                id={id}
-                select={select}
-                focus={flag?.module || 1}
+              <EventLog
+                data={{ events }}
+                inspect={inspect}
+                preview
+                openAll={openSessions}
               />
               <DiagnosticSignals
                 counts={counts}
                 hasFaultLog={!!log.caseId}
-                changePage={setPage}
+                changePage={openSessions}
               />
             </div>
             <section className="card report">

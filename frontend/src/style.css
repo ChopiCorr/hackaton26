@@ -84,6 +84,9 @@ li {
   justify-content: space-between;
   padding: 0 2.2rem;
 }
+.top > button {
+  color: #182c2d;
+}
 .brand {
   display: flex;
   align-items: center;
@@ -460,6 +463,11 @@ footer span {
   background: #f0f4ed;
   padding: 9px;
   border-radius: 5px;
+}
+.note.note-error {
+  color: #932e20;
+  background: #fff0ee;
+  border: 1px solid #e6b0a8;
 }
 .report article,
 .report details,
@@ -880,4 +888,84 @@ td:first-child {
 }
 .causal-chain > summary {
   font-size: 1.3rem;
+}
+.analysis-layout > .session-list {
+  margin: 0;
+  min-width: 0;
+}
+.session-list .eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.session-list .card-head {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.session-intro {
+  max-width: 44rem;
+  font-size: 0.88rem;
+}
+.session-list tbody tr:hover {
+  background: #f7faf8;
+}
+.session-list td:last-child {
+  text-align: right;
+}
+.session-list td:last-child button {
+  white-space: nowrap;
+  color: #185d52;
+}
+.session-type {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #eaf1f4;
+  color: #285d70;
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.session-type.type-dcfc {
+  background: #fff0e4;
+  color: #94451c;
+}
+.session-type.type-ac {
+  background: #edf2e8;
+  color: #426033;
+}
+.session-duration {
+  white-space: nowrap;
+}
+.session-alert {
+  color: #a33f2d;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.session-clear {
+  color: #64756f;
+  white-space: nowrap;
+}
+.session-detail > .text-btn {
+  margin-bottom: 20px;
+}
+.session-detail-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.session-detail-heading p {
+  margin-bottom: 0;
+}
+.session-detail-heading .session-duration {
+  padding: 12px 16px;
+  border-radius: 7px;
+  background: #f4f7f4;
+}
+.session-duration small {
+  display: block;
+  margin-top: 5px;
 }

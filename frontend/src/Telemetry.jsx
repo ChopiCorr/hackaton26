@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Activity } from "lucide-react";
-import { eventNames, useData } from "./data";
+import { useData } from "./data";
 import { labelFor, millis, timeLabel } from "./log";
 
 const colors = ["#e16f39", "#247c93", "#9481b3"];
@@ -131,7 +131,7 @@ function SeriesChart({ times, lines, unit }) {
   );
 }
 
-export function Telemetry({ log, events, id, select, day, focus }) {
+export function Telemetry({ log, id, day, focus }) {
   const channels = log.signals.channels;
   const [channelIndex, setChannel] = useState(0);
   const channel = channels[channelIndex];
@@ -165,18 +165,8 @@ export function Telemetry({ log, events, id, select, day, focus }) {
       <div className="eyebrow">
         <Activity size={16} /> SIGNAL ANALYSIS
       </div>
-      <h2>Event telemetry</h2>
+      <h2>Session measurements</h2>
       <div className="chart-selects">
-        <label>
-          Drive or charge
-          <select value={id || ""} onChange={(e) => select(e.target.value)}>
-            {events.map((e) => (
-              <option value={e.event_id} key={e.event_id}>
-                {e.event_id} · {eventNames[e.type]}
-              </option>
-            ))}
-          </select>
-        </label>
         <label>
           Measurement
           <select

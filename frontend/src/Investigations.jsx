@@ -196,7 +196,7 @@ export function Investigations({ openEvent, events, log }) {
             <Play size={15} /> {busy ? "Starting…" : "Start Investigations"}
           </button>
         </div>
-        {log.agentNote && <p className="note">{log.agentNote}</p>}
+        {log.agentNote && <p className="note note-error">{log.agentNote}</p>}
         {!log.agentNote && health && !health.llm_configured && (
           <p className="note">
             The backend has no LLM key in its environment. After updating .env,
