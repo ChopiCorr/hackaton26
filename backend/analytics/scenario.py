@@ -21,6 +21,7 @@ Run from the repository root::
 """
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -37,33 +38,33 @@ CHARGE_DT_S = 5
 SLOW_DT_S = 60
 
 # --- Injected fault (hidden from the agent) ---
-FAULT_MODULE = 3  # 1-based
-FAULT_START_TRIP = "TripA06"  # in the 2020 replay
+FAULT_MODULE = 7  # default; override with --fault-module or FAULT_MODULE env var
+FAULT_START_TRIP = "TripA08"  # in the 2020 replay
 STUCK_VALVE_FRACTION = 0.04
 
 # --- Modelling assumptions ---
-HOTSPOT_CELL = 14  # 1-based position of the cell next to the module terminal busbar
+HOTSPOT_CELL = config.SENSOR_CELLS[1]  # cell next to the module terminal busbar
 HOTSPOT_GAIN = 0.45
 HEAT_R_FACTOR = (
     2.5  # HPPC ohmic R underestimates total heat; polarization roughly doubles it
 )
-DCFC_CURRENT_A = 180.0  # ~70 kW charger
-AC_CURRENT_A = 32.0  # ~11 kW wallbox
+DCFC_CURRENT_A = 135.0  # ~48 kW of the i3's 50 kW CCS limit
+AC_CURRENT_A = 20.0  # ~7.4 kW on-board charger
 LIMP_DISCHARGE_A = -150.0  # reduced-power mode caps discharge at ~55 kW
 # Parasitic (self-discharge / side-reaction) loss of every cell at 25 °C, doubling per
 # 10 K. Accelerated so that the imbalance develops within the replayed window; the
 # value is identical for all cells, so no cell is intrinsically defective.
 PARASITIC_PER_H_25C = 0.008
-BALANCING_PER_H = 0.004
-WH_PER_KM = 150.0
-PACK_KWH = 42.6
+BALANCING_PER_H = 0.0015  # passive bleed ~90 mA on a 60 Ah cell
+WH_PER_KM = 135.0
+PACK_KWH = 21.6  # BMW i3 60 Ah pack (gross)
 
 # --- Driver habits ---
 DCFC_ELEVATION_GAIN_M = 45.0
 DCFC_IF_SOC_BELOW = 0.65
 DCFC_TARGET_SOC = 0.90
-EMERGENCY_DCFC_SOC = 0.20
-AC_IF_SOC_BELOW = 0.35
+EMERGENCY_DCFC_SOC = 0.25
+AC_IF_SOC_BELOW = 0.75  # the 60 Ah i3 is plugged in most evenings
 AC_TARGET_SOC = 0.95
 
 N_MOD = config.N_MODULES
@@ -89,13 +90,14 @@ class PackState:
 
 
 class Simulator:
-    def __init__(self, cal: Calibration, rng: np.random.Generator):
+    def __init__(self, cal: Calibration, rng: np.random.Generator, fault_module: int):
         self.cal = cal
         self.rng = rng
+        self.fault_module = fault_module
         self.r_spread = 1.0 + rng.normal(
             0.0, 0.03, config.N_CELLS
         )  # manufacturing spread
-        self.r_spread[(FAULT_MODULE - 1) * N_CPM + HOTSPOT_CELL - 1] = (
+        self.r_spread[(fault_module - 1) * N_CPM + HOTSPOT_CELL - 1] = (
             1.01  # a typical cell
         )
         self.dtcs: list[dict] = []
@@ -108,13 +110,15 @@ class Simulator:
     def _valve_fraction(self, cmd: np.ndarray, t: pd.Timestamp) -> np.ndarray:
         frac = cmd.copy()
         if self.fault_start is not None and t >= self.fault_start:
-            frac[FAULT_MODULE - 1] = min(frac[FAULT_MODULE - 1], STUCK_VALVE_FRACTION)
+            frac[self.fault_module - 1] = min(
+                frac[self.fault_module - 1], STUCK_VALVE_FRACTION
+            )
         return frac
 
     def _cell_temps(
         self, temp_c: np.ndarray, t_in: float, flow_ratio: np.ndarray
     ) -> np.ndarray:
-        """Module bulk temperature plus a busbar hot spot centred on cell 14.
+        """Module bulk temperature plus a busbar hot spot at the terminal cell.
 
         When coolant stagnates (flow ratio << 1) it no longer spreads the terminal heat
         along the module, so the hot spot grows with the module's excess over the inlet.
@@ -126,7 +130,9 @@ class Simulator:
     def step(
         self, st: PackState, t, dt, current_a, ambient_c, pump_on, balancing_allowed
     ) -> dict:
-        t_in = float(np.clip(ambient_c - 3.0, 18.0, 26.0)) if pump_on else ambient_c
+        # Coolant follows ambient (no heater modelled); in summer the chiller caps it at
+        # 24 degC. It never warms a cold pack.
+        t_in = float(min(ambient_c, 24.0)) if pump_on else ambient_c
         cmd = (
             np.clip((st.temp_c - 22.0) / 6.0, 0.15, 1.0) if pump_on else np.zeros(N_MOD)
         )
@@ -232,7 +238,7 @@ class Simulator:
         """Unlogged parking: passive cooling and parasitic loss in 10-minute steps.
 
         Heat leaves through the module housing; where coolant stagnates, the terminal
-        region (cell 14) stays the warmest part of the module while it cools down.
+        region (terminal cell) stays the warmest part of the module while it cools down.
         """
         if st.t is None:
             return
@@ -303,7 +309,7 @@ class Simulator:
                 event_type="trip",
                 speed_kmh=round(r.velocity_km_per_h, 1),
                 elevation_m=round(r.elevation_m, 1),
-                power_limit_kw=55.0 if limp else 120.0,
+                power_limit_kw=55.0 if limp else 125.0,
                 charge_limit_a=np.nan,
             )
             rows.append(row)
@@ -398,11 +404,22 @@ def _load_trips() -> tuple[pd.DataFrame, pd.DataFrame]:
     return summary, data
 
 
-def build(seed: int = SEED) -> dict:
+def build(
+    seed: int = SEED,
+    fault_module: int | None = None,
+    fault_start_trip: str | None = None,
+) -> dict:
     cal = calibrate()
     save_calibration(cal)
     rng = np.random.default_rng(seed)
-    sim = Simulator(cal, rng)
+    if fault_module is None:
+        fault_module = int(os.environ.get("FAULT_MODULE", FAULT_MODULE))
+    fault_trip = fault_start_trip or os.environ.get(
+        "FAULT_START_TRIP", FAULT_START_TRIP
+    )
+    if not 1 <= fault_module <= N_MOD:
+        raise ValueError(f"fault module must be 1..{N_MOD}")
+    sim = Simulator(cal, rng, fault_module)
     summary, data = _load_trips()
     st = PackState(
         temp_c=np.full(N_MOD, 15.0), soc_offset=rng.normal(0.0, 0.002, config.N_CELLS)
@@ -414,7 +431,7 @@ def build(seed: int = SEED) -> dict:
         start = trip["start"]
         if prev_end is not None and start < prev_end + pd.Timedelta(minutes=5):
             start = prev_end + pd.Timedelta(minutes=10)
-        if trip["replay"] and trip["trip"] == FAULT_START_TRIP:
+        if trip["replay"] and trip["trip"] == fault_trip:
             sim.fault_start = start - pd.Timedelta(hours=12)
         tdf = data[data["trip"] == trip["trip"]]
         eid = f"E{len(events) + 1:03d}"
@@ -474,6 +491,8 @@ def build(seed: int = SEED) -> dict:
             )
             prev_end = crows[-1]["ts"]
 
+    if sim.fault_start is None:
+        raise ValueError(f"unknown fault start trip {fault_trip}; use TripA01..TripA32")
     tel = pd.DataFrame(rows)
     ev = pd.DataFrame(events)
     dtc = pd.DataFrame(sim.dtcs, columns=["ts", "code", "module", "cell", "detail"])
@@ -516,13 +535,29 @@ def _case_file(tel: pd.DataFrame, ev: pd.DataFrame, dtc: pd.DataFrame) -> dict:
     flagged = dev.iloc[-1] if len(dev) else None
     m = int(flagged["module"]) if flagged is not None else None
     c = int(flagged["cell"]) if flagged is not None else None
+    # The complaint and the workshop's first guess follow what actually happened.
+    complaint = ["Displayed range has dropped noticeably over the last weeks."]
+    if (dtc["code"] == "POWER_LIMIT_ACTIVE").any():
+        complaint.append(
+            "Car went into reduced power ('turtle') mode during recent drives."
+        )
+    if (dtc["code"] == "CHARGE_CURRENT_DERATED").any():
+        complaint.append("DC fast charging seemed slower than usual.")
+    if flagged is not None:
+        diagnosis = (
+            f"BMS reports a voltage deviation on module {m} cell {c}; cell degradation is "
+            f"suspected. Quoted repair: replace module {m}."
+        )
+    else:
+        diagnosis = (
+            "No BMS fault codes affecting drivability. The range loss is attributed to "
+            "normal battery ageing; quoted: battery capacity test, no repair."
+        )
     return {
-        "vehicle": "BEV, 96s NMC pack, 6 liquid-cooled modules x 16 cells (synthetic topology)",
+        "vehicle": f"BMW i3 60 Ah (synthetic replay); {config.N_CELLS}s NMC pack, "
+        f"{config.N_MODULES} liquid-cooled modules x {config.CELLS_PER_MODULE} cells",
         "reported_on": str(trips["end"].iloc[-1].date()),
-        "customer_complaint": [
-            "Displayed range has dropped noticeably over the last weeks.",
-            "Car went into reduced power ('turtle') mode during recent drives.",
-        ],
+        "customer_complaint": complaint,
         "symptoms_observed_by_workshop": {
             "range_at_100pct_km_first_10_trips_vs_last_5": [
                 full_range(trips["event_id"].iloc[:10]),
@@ -534,14 +569,11 @@ def _case_file(tel: pd.DataFrame, ev: pd.DataFrame, dtc: pd.DataFrame) -> dict:
             if flagged is not None
             else None,
         },
-        "workshop_preliminary_diagnosis": (
-            f"BMS reports a voltage deviation on module {m} cell {c}; cell degradation is "
-            f"suspected. Quoted repair: replace module {m}."
-        ),
+        "workshop_preliminary_diagnosis": diagnosis,
         "data_available": {
             "events": "trip and charging-session log",
             "telemetry": "module temperatures (2 sensors per module), coolant inlet and "
-            "per-module outlet temperature, valve command, balancing flag, 96 cell voltages",
+            f"per-module outlet temperature, valve command, balancing flag, {config.N_CELLS} cell voltages",
             "dtc_log": "BMS diagnostic trouble codes with timestamps",
             "calibration": "healthy-cell R(T) and OCV(SOC) from LG 18650HG2; NASA aging reference",
         },
@@ -551,20 +583,26 @@ def _case_file(tel: pd.DataFrame, ev: pd.DataFrame, dtc: pd.DataFrame) -> dict:
 def _ground_truth(sim: Simulator, ev: pd.DataFrame) -> dict:
     after = ev[(ev["type"] == "dcfc") & (ev["start"] >= sim.fault_start)]
     return {
-        "root_cause": "Coolant valve of module 3 stuck nearly closed",
-        "fault_module": FAULT_MODULE,
+        "root_cause": f"Coolant valve of module {sim.fault_module} stuck nearly closed",
+        "fault_module": sim.fault_module,
         "fault_start": sim.fault_start,
         "stuck_valve_fraction": STUCK_VALVE_FRACTION,
         "trigger": "DC fast charging right after trips with large elevation gain",
         "mechanism": [
-            "Low coolant flow through module 3 -> poor heat removal under high current",
-            "Hot spot at cell 14 (terminal busbar) when coolant stagnates",
-            "BMS thermal latch disables balancing of module 3 for 72 h after >47 degC",
-            "Faster temperature-driven parasitic loss at the hot spot -> SOC offset of cell 14",
+            (
+                f"Low coolant flow through module {sim.fault_module} -> poor heat removal under "
+                "high current"
+            ),
+            f"Hot spot at cell {HOTSPOT_CELL} (terminal busbar) when coolant stagnates",
+            (
+                f"BMS thermal latch disables balancing of module {sim.fault_module} for 72 h "
+                "after >47 degC"
+            ),
+            f"Faster temperature-driven parasitic loss at the hot spot -> SOC offset of cell {HOTSPOT_CELL}",
             "SOC offset -> voltage deviation DTC -> reduced power mode and lower range estimate",
         ],
-        "cell_14_health": "Healthy: same parasitic kinetics, R within manufacturing spread",
-        "false_hypothesis": "Cell 14 degradation (would need higher R and lower capacity)",
+        "flagged_cell_health": "Healthy: same parasitic kinetics, R within manufacturing spread",
+        "false_hypothesis": f"Cell {HOTSPOT_CELL} degradation (would need higher R and lower capacity)",
         "scenario_constants": {
             "parasitic_per_h_25c": PARASITIC_PER_H_25C,
             "balancing_per_h": BALANCING_PER_H,
@@ -576,7 +614,20 @@ def _ground_truth(sim: Simulator, ev: pd.DataFrame) -> dict:
 
 
 def main() -> None:
-    result = build()
+    import argparse
+
+    p = argparse.ArgumentParser(description="Generate the synthetic fault scenario")
+    p.add_argument(
+        "--fault-module", type=int, default=None, help=f"1-{N_MOD} (default 3)"
+    )
+    p.add_argument(
+        "--fault-start-trip",
+        default=None,
+        help="2020 replay trip, e.g. TripA06 (default)",
+    )
+    p.add_argument("--seed", type=int, default=SEED)
+    args = p.parse_args()
+    result = build(args.seed, args.fault_module, args.fault_start_trip)
     print(json.dumps({k: v for k, v in result.items() if k != "case"}, indent=2))
     print(json.dumps(result["case"], indent=2, default=str))
 

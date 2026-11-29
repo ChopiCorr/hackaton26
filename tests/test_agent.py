@@ -183,7 +183,7 @@ def test_loop_runs_tools_rejects_incomplete_verdict_and_finishes():
             _resp(
                 [
                     _call("t1", "get_trip_anomalies", {"top_n": 5}),
-                    _call("t2", "check_cell_health", {"module": 3, "cell": 14}),
+                    _call("t2", "check_cell_health", {"module": 3, "cell": 11}),
                 ],
                 reasoning="Start with the flagged cell and the event ranking.",
             ),

@@ -35,7 +35,7 @@ def test_case(client):
     case = client.get("/case").json()
     assert case["symptoms_observed_by_workshop"]["flagged_cell"] == {
         "module": 3,
-        "cell": 14,
+        "cell": config.SENSOR_CELLS[1],
     }
 
 
@@ -47,8 +47,11 @@ def test_tools_list_and_run(client):
         "correlate_external_factors",
         "compare_with_history",
     }
-    r = client.post("/tools/check_cell_health", json={"module": 3, "cell": 14})
-    assert r.status_code == 200 and r.json()["cell"] == "m3c14"
+    flagged = f"m3c{config.SENSOR_CELLS[1]}"
+    r = client.post(
+        "/tools/check_cell_health", json={"module": 3, "cell": config.SENSOR_CELLS[1]}
+    )
+    assert r.status_code == 200 and r.json()["cell"] == flagged
     assert (
         client.post(
             "/tools/check_cell_health", json={"module": 9, "cell": 1}
@@ -61,12 +64,17 @@ def test_tools_list_and_run(client):
 def test_series_endpoints(client):
     ev = client.get("/events").json()
     assert len(ev["events"]) > 100 and ev["dtcs"]
-    s = client.get("/series/event/E088", params={"max_points": 50}).json()
-    assert s["points"] == 50 and len(s["modules"]) == 6
+    dc_id = next(e["event_id"] for e in reversed(ev["events"]) if e["type"] == "dcfc")
+    s = client.get(f"/series/event/{dc_id}", params={"max_points": 50}).json()
+    assert s["points"] == 50
+    assert len(s["modules"]) == config.N_MODULES
     assert len(s["modules"][2]["temp_c"]) == len(s["t"]) == 50
     assert client.get("/series/event/E999").status_code == 404
-    assert client.get("/series/cell", params={"module": 7}).status_code == 422
-    assert client.get("/series/cell").json()["cell"] == "m3c14"
+    assert (
+        client.get("/series/cell", params={"module": config.N_MODULES + 1}).status_code
+        == 422
+    )
+    assert client.get("/series/cell").json()["cell"] == f"m3c{config.SENSOR_CELLS[1]}"
     assert client.get("/series/cooling", params={"module": 3}).json()["sessions"]
     assert client.get("/series/range").json()["weeks"]
 
@@ -74,7 +82,7 @@ def test_series_endpoints(client):
 def test_investigation_lifecycle(client, tmp_investigations, monkeypatch):
     fake = FakeClient(
         [
-            _resp([_call("t1", "check_cell_health", {"module": 3, "cell": 14})]),
+            _resp([_call("t1", "check_cell_health", {"module": 3, "cell": 11})]),
             _resp([_call("t2", "submit_verdict", GOOD_VERDICT)]),
         ]
     )
@@ -131,3 +139,16 @@ def test_ml_series(client):
     one = client.get("/series/ml", params={"module": 3}).json()
     assert set(one["events"][0]["residual_k"]) == {"3"}
     assert client.get("/series/ml", params={"module": 9}).status_code == 422
+
+
+def test_modules_endpoint(client):
+    body = client.get("/modules").json()
+    lay = body["layout"]
+    assert (
+        lay["modules"] == config.N_MODULES
+        and lay["cells_per_module"] == config.CELLS_PER_MODULE
+    )
+    assert lay["rows"] * lay["cols"] >= lay["modules"]
+    assert len(body["modules"]) == config.N_MODULES
+    assert body["summary"]["FAULT"] == [3]
+    assert {"layout_row", "layout_col", "findings"} <= set(body["modules"][0])

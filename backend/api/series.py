@@ -33,6 +33,23 @@ def _event_rows(s) -> dict[str, np.ndarray]:
     }
 
 
+def flagged_cell() -> tuple[int, int]:
+    """The cell the BMS points at in the case file (default view for charts)."""
+    import json
+
+    try:
+        case = json.loads(config.CASE_JSON.read_text(encoding="utf-8"))
+        fc = case["symptoms_observed_by_workshop"]["flagged_cell"]
+        return int(fc["module"]), int(fc["cell"])
+    except OSError, KeyError, TypeError, ValueError:
+        return 1, 1
+
+
+def _resolve(module: int | None, cell: int | None) -> tuple[int, int]:
+    fm, fc = flagged_cell()
+    return (fm if module is None else module), (fc if cell is None else cell)
+
+
 def _check_cell(module: int, cell: int) -> None:
     if not 1 <= module <= N_MOD:
         raise ValueError(f"module must be 1..{N_MOD}")
@@ -79,9 +96,13 @@ def events() -> dict:
 
 
 def event_series(
-    event_id: str, module: int = 3, cell: int = 14, max_points: int = 400
+    event_id: str,
+    module: int | None = None,
+    cell: int | None = None,
+    max_points: int = 400,
 ) -> dict:
     """Time series of one event: current, SOC, module temperatures, coolant, one cell."""
+    module, cell = _resolve(module, cell)
     _check_cell(module, cell)
     s = load_scenario()
     rows_by_event = _event_rows(s)
@@ -129,8 +150,9 @@ def event_series(
     }
 
 
-def cell_trend(module: int = 3, cell: int = 14) -> dict:
+def cell_trend(module: int | None = None, cell: int | None = None) -> dict:
     """Per-trip mean voltage deviation of one cell, with its module peers for reference."""
+    module, cell = _resolve(module, cell)
     _check_cell(module, cell)
     s = load_scenario()
     rows_by_event = _event_rows(s)
@@ -138,7 +160,7 @@ def cell_trend(module: int = 3, cell: int = 14) -> dict:
     points = []
     for e in s.ev[s.ev["type"] == "trip"].itertuples():
         rows = rows_by_event[e.event_id]
-        dev = s.dev_mv[rows, m, :]  # rows x 16
+        dev = s.dev_mv[rows, m, :]  # rows x cells
         mean = dev.mean(axis=0)
         peers = np.delete(mean, c)
         points.append(

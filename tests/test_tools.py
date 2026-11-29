@@ -29,7 +29,7 @@ def scenario():
 
 CALLS = [
     ("get_trip_anomalies", {"event_id": None, "top_n": None}),
-    ("check_cell_health", {"module": 3, "cell": 14}),
+    ("check_cell_health", {"module": 3, "cell": config.SENSOR_CELLS[1]}),
     ("correlate_external_factors", {"module": None, "split_date": None}),
     ("compare_with_history", {"module": None, "split_date": None}),
 ]
@@ -62,7 +62,7 @@ def test_event_detail():
 
 
 def test_cell_health_separates_resistance_from_offset():
-    r = tools.check_cell_health(3, 14)
+    r = tools.check_cell_health(3, config.SENSOR_CELLS[1])
     ir = r["internal_resistance_25c"]
     # Resistance close to peers and to the LG healthy reference.
     assert abs(ir["vs_peers_pct"]) < 10
@@ -82,8 +82,8 @@ def test_history_finds_module_with_changed_cooling():
 @pytest.mark.parametrize(
     ("name", "args"),
     [
-        ("check_cell_health", {"module": 7, "cell": 1}),
-        ("check_cell_health", {"module": 1, "cell": 17}),
+        ("check_cell_health", {"module": config.N_MODULES + 1, "cell": 1}),
+        ("check_cell_health", {"module": 1, "cell": config.CELLS_PER_MODULE + 1}),
         ("get_trip_anomalies", {"event_id": "E999"}),
         ("no_such_tool", {}),
     ],

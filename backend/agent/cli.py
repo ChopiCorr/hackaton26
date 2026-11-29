@@ -117,9 +117,15 @@ def smoke_test(model: str | None, effort: str) -> None:
 
     inv = Investigation(model=model, effort=effort, max_turns=1)
     tool = next(t for t in TOOLS if t["function"]["name"] == "check_cell_health")
+    from backend.api.series import flagged_cell
+
+    module, cell = flagged_cell()
     messages = [
         {"role": "system", "content": "You are a battery diagnostician. Use the tool."},
-        {"role": "user", "content": "Call check_cell_health for module 3, cell 14."},
+        {
+            "role": "user",
+            "content": f"Call check_cell_health for module {module}, cell {cell}.",
+        },
     ]
     total_in = total_out = 0
     for step in (1, 2):

@@ -29,18 +29,55 @@ read from `.env` (`OPENCODE_API_KEY` / `API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`).
 | POST | `/investigations` | start an investigation in the background (202) |
 | GET | `/investigations` | list of investigations, newest first (no traces) |
 | GET | `/investigations/{id}` | status, trace (incremental), verdict |
+| GET | `/modules` | module check: status and measured symptoms per module/cell, pack layout |
 | GET | `/events` | trip / charging log with per-module peak temperatures, all DTCs |
-| GET | `/series/event/{event_id}` | one event as time series (charts) |
-| GET | `/series/cell?module=3&cell=14` | per-trip voltage deviation of a cell vs its peers |
+| GET | `/series/event/{event_id}` | one event as time series (charts; default cell: the flagged one) |
+| GET | `/series/cell` | per-trip voltage deviation of a cell vs its peers (default: the cell the BMS flagged) |
 | GET | `/series/cooling?module=3` | per DC session: heating vs median module, coolant pickup |
 | GET | `/series/range` | weekly range extrapolated to 100 % SOC |
 | GET | `/series/ml?module=3` | ML: heating residual vs healthy-baseline model, anomaly flags, onset |
+| POST | `/bms/validate` | check an `ev-bms-log` file (request body); nothing is stored |
+| POST | `/cases?activate=false` | upload an `ev-bms-log` file and install it as a case |
+| GET | `/cases` | all cases (generated scenario + uploaded); `active` marks the one in use |
+| GET | `/cases/active` | the active case |
+| POST | `/cases/{case_id}/activate` | switch the active case |
 | GET | `/tools` | evidence tools with their input schemas |
 | POST | `/tools/{name}` | run one tool directly; body = its arguments |
 
-Errors: `404` unknown id or event, `422` invalid parameters, `429` two runs already
-in progress, `503` scenario missing or no LLM key. Error bodies are
+Errors: `400` empty upload, `404` unknown id or event, `409` case switch while an
+investigation runs, `413` upload over 200 MB, `422` invalid parameters or BMS file,
+`429` two runs already in progress, `503` scenario missing or no LLM key. Error bodies are
 `{"detail": "message"}`.
+
+## BMS files and cases
+
+A *case* is one vehicle's data: the generated scenario (`case_id` `scenario`) or an
+uploaded `ev-bms-log` file (`docs/BMS_FORMAT.md`), stored under its `vehicle.id`. One
+case is active at a time; `/case`, `/modules`, `/events`, `/series/*`, `/tools/*` and
+new investigations use it. Investigation records carry `case_id`.
+
+Upload the file as the raw request body (`.json` or `.json.gz`), no multipart form:
+
+```js
+const file = input.files[0];
+const r = await fetch("/api/bms/validate", { method: "POST", body: file });
+// 200 {"valid": true, "summary": {...}}  or  422 {"detail": {"valid": false, "errors": [...]}}
+await fetch("/api/cases?activate=true", { method: "POST", body: file });  // 201 case info
+```
+
+`POST /cases` response (also the shape of every item of `GET /cases`):
+
+```json
+{"case_id": "SIM-I3-0001", "active": true, "ready": true,
+ "vehicle": "BMW i3 60 Ah ...", "reported_on": "2020-07-22",
+ "dtc_counts": {"CELL_VOLTAGE_DEVIATION": 16}, "flagged_cell": {"module": 3, "cell": 11},
+ "source": "synthetic", "summary": {"pack": "96s, 8 modules, 60.0 Ah NMC, liquid cooling", "...": "..."}}
+```
+
+`422` errors list what is wrong, e.g. `"module 3 has no cell 13"` or
+`"pack_current: unit must be A"`. Switching (`activate`) is refused with `409` while an
+investigation runs. The first request after a switch retrains the ML baseline for that
+vehicle (a few seconds).
 
 ## Investigations
 
@@ -100,7 +137,7 @@ Every event has `t` (UTC time) and `type`:
 | `start` | `model`, `effort` | run header |
 | `reasoning` | `turn`, `text` | the agent's thinking (collapsible) |
 | `text` | `turn`, `text` | what the agent says, Markdown |
-| `tool_call` | `tool`, `input` | "calls check_cell_health(module=3, cell=14)" |
+| `tool_call` | `tool`, `input` | "calls check_cell_health(module=3, cell=11)" |
 | `tool_result` | `tool`, `chars` (+ `result` with `include_results=true`) | result received |
 | `tool_error` | `tool`, `error` | failed call |
 | `verdict_rejected` | `problems` (list of strings) | verdict sent back for fixes |
@@ -117,12 +154,12 @@ Every event has `t` (UTC time) and `type`:
     {
       "id": "H1",
       "kind": "obvious | systemic | external | other",
-      "statement": "Cell m3c14 has degraded ...",
+      "statement": "Cell m3c11 has degraded ...",
       "expected_if_true": ["string"],
       "evidence": [
         {
           "tool": "check_cell_health",
-          "finding": "m3c14 internal resistance 0.453 mOhm vs peers 0.448 (+1.1%) ...",
+          "finding": "m3c11 internal resistance 0.453 mOhm vs peers 0.448 (+1.1%) ...",
           "when": "full history to 2020-07-22",
           "supports": false
         }
@@ -145,7 +182,7 @@ Every event has `t` (UTC time) and `type`:
   "recommended_actions": ["string"],
   "missing_data": ["string"],
   "charts": [
-    {"title": "string", "event_id": "E088 or null", "signals": ["string"], "why": "string"}
+    {"title": "string", "event_id": "E106 or null", "signals": ["string"], "why": "string"}
   ]
 }
 ```
@@ -155,15 +192,62 @@ as contradicting evidence. `charts` are the agent's suggestions; map `event_id` 
 `/series/event/{event_id}` and module-level signals to `/series/cooling` or
 `/series/cell`.
 
+## Module check (battery map)
+
+### `GET /api/modules`
+
+Measured symptoms per module and cell, compared with the vehicle's own healthy history
+and with the other modules (`backend/analytics/module_check.py`). Findings are
+symptoms, not causes; the agent's verdict says which symptom causes which.
+
+```json
+{
+  "layout": {"modules": 8, "cells_per_module": 12, "rows": 2, "cols": 4, "sensor_cells": [2, 11]},
+  "windows": {"healthy_reference_until": "2020-06-22 00:00", "recent_from": "2020-07-02 00:00"},
+  "summary": {"FAULT": [3], "WARNING": [4], "OK": [1, 2, 5, 6, 7, 8]},
+  "modules": [
+    {"module": 3, "status": "FAULT", "layout_row": 0, "layout_col": 2,
+     "findings": [
+       {"code": "COOLANT_PICKUP_HIGH", "severity": "FAULT",
+        "text": "coolant leaves the module at nearly module temperature ...",
+        "measured": {"recent_pickup_ratio": 1.0}, "reference": {"healthy_pickup_ratio": 0.57},
+        "onset": "2020-07-01 13:43"},
+       {"code": "CELL_VOLTAGE_OFFSET", "severity": "FAULT", "cells": [11],
+        "text": "voltage offset from the module median that does not depend on current",
+        "measured": {"recent_offset_mv": -35.3}, "reference": {"healthy_offset_mv": -0.5},
+        "onset": "2020-07-02 17:36"}
+     ]}
+  ],
+  "thresholds": {"cell_offset_mv": [15.0, 30.0], "...": "..."},
+  "note": "Findings are measured symptoms ... They do not state causes."
+}
+```
+
+| `code` | Measured symptom |
+| --- | --- |
+| `HEATING_ABOVE_BASELINE` | heats more than the healthy-baseline ML model predicts |
+| `HOTTER_THAN_PEERS` | hotter than the other modules during DC fast charging |
+| `COOLANT_PICKUP_HIGH` | coolant leaves at nearly module temperature while cooling is requested |
+| `CELL_VOLTAGE_OFFSET` | cell voltage offset that does not depend on current (`cells`) |
+| `CELL_RESISTANCE_HIGH` | cell resistance at 25 degC above the other cells (`cells`) |
+| `CELL_CAPACITY_LOW` | implied cell capacity below the other cells (`cells`) |
+| `BALANCING_REDUCED` | balancing active for a smaller share of rest periods |
+| `SENSOR_DROPOUTS` | a temperature sensor misses samples |
+| `BMS_DTC` | a BMS code that points at this module (reported as is) |
+
+Suggested view: a `rows x cols` grid of modules coloured by `status` (OK green,
+WARNING amber, FAULT red); clicking a module lists its findings, and cells listed in
+`cells` are highlighted inside the module (`cells_per_module` cells per module).
+
 ## Chart data
 
-### `GET /series/event/{event_id}?module=3&cell=14&max_points=400`
+### `GET /series/event/{event_id}?module=3&cell=11&max_points=400`
 
 Arrays are aligned with `t`:
 
 ```json
 {
-  "event_id": "E088", "type": "dcfc", "start": "...", "end": "...", "points": 400,
+  "event_id": "E106", "type": "dcfc", "start": "...", "end": "...", "points": 400,
   "t": ["2020-07-01T13:44:16", "..."],
   "pack_current_a": [180.0, "..."],
   "pack_soc_pct": [26.2, "..."],
@@ -172,23 +256,24 @@ Arrays are aligned with `t`:
   "modules": [
     {"module": 1, "temp_c": [], "coolant_out_c": [], "valve_cmd_pct": [], "balancing": []}
   ],
-  "cell": {"id": "m3c14", "voltage_v": [], "deviation_mv": []},
+  "...": "one entry per module (8 for the BMW i3 pack)",
+  "cell": {"id": "m3c11", "voltage_v": [], "deviation_mv": []},
   "units": {"current": "A (negative = discharge)", "temperature": "degC", "deviation": "mV vs module median"}
 }
 ```
 
-Good default views: `E088` (first overheated DC session), `E116` (last one),
-`E087` (hill trip before E088).
+Good default views (ids of the current scenario; find them in `/events`): `E106`
+(first overheated DC session), `E139` (last one), `E105` (hill trip before E106).
 
 Recommended dashboard: `/series/ml` (when and where behaviour left the healthy norm),
-`/series/cooling?module=3` (coolant stopped flowing), `/series/cell` (cell 14 offset
-appears after the fault, not gradually), `/series/event/E116` (one overheated session),
+`/series/cooling?module=3` (coolant stopped flowing), `/series/cell` (flagged cell offset
+appears after the fault, not gradually), `/series/event/E139` (one overheated session),
 `/series/range` (the customer's symptom).
 
-### `GET /series/cell?module=3&cell=14`
+### `GET /series/cell?module=3&cell=11`
 
 ```json
-{"cell": "m3c14", "unit": "mV vs module median",
+{"cell": "m3c11", "unit": "mV vs module median",
  "trips": [{"event_id": "E115", "start": "...", "cell_mean_dev_mv": -50.6,
             "peers_p10_mv": -15.2, "peers_p90_mv": 1.4}]}
 ```
@@ -199,13 +284,13 @@ Plot `cell_mean_dev_mv` as a line and the peer band between `peers_p10_mv` and
 ### `GET /series/cooling?module=3`
 
 ```json
-{"sessions": [{"event_id": "E116", "start": "...",
+{"sessions": [{"event_id": "E139", "start": "...",
                "heating_vs_median": {"3": 2.51},
                "coolant_pickup": {"3": 1.0},
                "peak_rise_k": {"3": 19.8}}]}
 ```
 
-Without `module` every module "1".."6" is present. `heating_vs_median = 1.0` is
+Without `module` every module "1".."8" is present. `heating_vs_median = 1.0` is
 normal; module 3 jumps to 1.6-2.5 after the fault. `coolant_pickup` near 1.0 means no
 coolant flow.
 
@@ -214,7 +299,7 @@ coolant flow.
 The ML layer (`backend/analytics/ml_baseline.py`): a scikit-learn model trained on the
 vehicle's healthy history predicts each module's temperature rise per event; the
 residual is *measured minus predicted*. An Isolation Forest flags anomalous
-(event, module) pairs. Without `module` all modules "1".."6" are present.
+(event, module) pairs. Without `module` all modules "1".."8" are present.
 
 ```json
 {
@@ -224,7 +309,7 @@ residual is *measured minus predicted*. An Isolation Forest flags anomalous
   "residual_std_k": 1.51,
   "onset_by_module": {"3": "2020-07-01T09:05:25", "1": null},
   "events": [
-    {"event_id": "E116", "type": "dcfc", "start": "...",
+    {"event_id": "E139", "type": "dcfc", "start": "...",
      "residual_k": {"3": 11.19}, "predicted_rise_k": {"3": 8.64}, "measured_rise_k": {"3": 19.83},
      "anomaly_score": {"3": 0.81}, "anomalous": {"3": true}}
   ]
@@ -239,13 +324,13 @@ next to the chart.
 ### `GET /events`
 
 ```json
-{"events": [{"event_id": "E088", "type": "trip | dcfc | ac", "route": "R-A07 or null",
+{"events": [{"event_id": "E106", "type": "trip | dcfc | ac", "route": "R-A07 or null",
              "start": "...", "end": "...", "elevation_gain_m": null, "ambient_c": 29.2,
              "soc_start_pct": 26.0, "soc_end_pct": 90.0,
              "peak_module_temp_c": [33.0, 33.0, 47.5, 33.5, 33.0, 33.0],
              "dtc_codes": ["CHARGE_CURRENT_DERATED", "MODULE_TEMP_HIGH"]}],
  "dtcs": [{"ts": "...", "code": "MODULE_TEMP_HIGH", "module": 3, "cell": null,
-           "detail": "max cell 47.0 degC", "event_id": "E088"}]}
+           "detail": "max cell 47.0 degC", "event_id": "E106"}]}
 ```
 
 ### `GET /series/range`
