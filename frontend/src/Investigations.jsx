@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { Fingerprint, Play, FlaskConical, History } from "lucide-react";
 import { api, useData } from "./data";
-import { HypothesisConfidence } from "./HypothesisConfidence";
+import { confidenceEstimate, HypothesisConfidence } from "./HypothesisConfidence";
 
 function Verdict({ v, openEvent, events }) {
   const cause = v.root_cause || {};
   const repair = v.workshop_repair_assessment;
+  const hypotheses = [...(v.hypotheses || [])].sort(
+    (a, b) => (confidenceEstimate(b) ?? -1) - (confidenceEstimate(a) ?? -1),
+  );
   return (
     <>
       <section className="card report diagnosis" aria-label="Agent diagnosis">
@@ -24,9 +27,10 @@ function Verdict({ v, openEvent, events }) {
         <p className="confidence-note">
           Confidence is the agent's uncalibrated assessment of each hypothesis
           based on the evidence. Hypotheses can overlap; estimates do not need to
-          add up to 100%.
+          add up to 100%. Sorted from highest to lowest confidence; unassessed
+          hypotheses appear last.
         </p>
-        {v.hypotheses?.map((h) => (
+        {hypotheses.map((h) => (
           <details className="hypothesis" key={h.id}>
             <summary>
               <span className="hypothesis-summary">

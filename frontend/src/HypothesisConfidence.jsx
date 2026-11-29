@@ -1,12 +1,18 @@
 import React from "react";
 
-export function HypothesisConfidence({ hypothesis }) {
+export function confidenceEstimate(hypothesis) {
   const estimate = hypothesis.confidence_estimate;
-  const valid =
-    typeof estimate === "number" &&
+  return typeof estimate === "number" &&
     Number.isFinite(estimate) &&
     estimate >= 0 &&
-    estimate <= 1;
+    estimate <= 1
+    ? estimate
+    : null;
+}
+
+export function HypothesisConfidence({ hypothesis }) {
+  const estimate = hypothesis.confidence_estimate;
+  const valid = confidenceEstimate(hypothesis) !== null;
   const percent = valid ? Math.round(estimate * 100) : null;
   const label = valid
     ? `${percent}%`
