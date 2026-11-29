@@ -182,7 +182,9 @@ Every event has `t` (UTC time) and `type`:
         }
       ],
       "status": "supported | refuted | contributing | inconclusive",
-      "reasoning": "string"
+      "reasoning": "string",
+      "confidence_estimate": 0.05,
+      "confidence_reason": "Normal resistance and contradictory historical evidence make cell degradation unlikely."
     }
   ],
   "root_cause": {
@@ -208,6 +210,24 @@ Every event has `t` (UTC time) and `type`:
 as contradicting evidence. `charts` are the agent's suggestions; map `event_id` to
 `/series/event/{event_id}` and module-level signals to `/series/cooling` or
 `/series/cell`.
+
+New verdicts add `confidence_estimate` and `confidence_reason` to every hypothesis.
+The estimate is a finite number from **0 to 1**, or `null` when the evidence does
+not allow an assessment. The UI displays it as an integer **percentage**: `0.8`
+becomes **80%**. The explanation describes the supporting/contradicting evidence
+and limitations behind the estimate.
+
+This is **subjective, uncalibrated agent confidence in the hypothesis itself**,
+not a measured fault probability, an anomaly score, or confidence in refuting a
+hypothesis. Causes and contributing factors can overlap, so estimates do not
+have to sum to 1. Do not derive percentages from status or the root cause's
+`high/medium/low` label.
+
+Existing URLs, request bodies and response fields are unchanged; the two nested
+verdict properties are additive. Older saved reports are returned unchanged and
+display **Not assessed** without an invented percentage. An explicitly `null`
+estimate displays **Insufficient evidence**. A new live run is needed to obtain
+agent estimates for a legacy report.
 
 ## Module check (battery map)
 

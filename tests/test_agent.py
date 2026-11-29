@@ -40,6 +40,12 @@ def _hyp(hid, kind, status, supports=True):
         ],
         "status": status,
         "reasoning": "because",
+        "confidence_estimate": {
+            "refuted": 0.05,
+            "supported": 0.85,
+            "contributing": 0.75,
+        }.get(status),
+        "confidence_reason": "Scripted assessment based on the supporting and contradicting test evidence.",
     }
 
 
@@ -337,3 +343,66 @@ def test_onset_range_counts_if_any_date_is_close():
     v = copy.deepcopy(GOOD_VERDICT)
     v["root_cause"]["onset"] = "Between 2020-06-22 and 2020-07-01"
     assert next(c for c in score(v)["checks"] if "onset" in c["check"])["passed"]
+
+
+@pytest.mark.parametrize("estimate", [0, 1, 0.8, None])
+def test_hypothesis_confidence_accepts_bounds_and_unknown(estimate):
+    verdict = copy.deepcopy(GOOD_VERDICT)
+    verdict["hypotheses"][1]["confidence_estimate"] = estimate
+    assert validate_verdict(verdict) == []
+
+
+@pytest.mark.parametrize(
+    "estimate", [-0.1, 1.01, 80, "0.8", True, float("nan"), float("inf")]
+)
+def test_hypothesis_confidence_rejects_invalid_estimates(estimate):
+    verdict = copy.deepcopy(GOOD_VERDICT)
+    verdict["hypotheses"][1]["confidence_estimate"] = estimate
+    assert any(
+        "confidence_estimate" in problem for problem in validate_verdict(verdict)
+    )
+
+
+def test_hypothesis_confidences_are_not_normalized_across_overlapping_causes():
+    verdict = copy.deepcopy(GOOD_VERDICT)
+    verdict["hypotheses"][1]["confidence_estimate"] = 0.9
+    verdict["hypotheses"][2]["confidence_estimate"] = 0.8
+    assert validate_verdict(verdict) == []
+
+
+@pytest.mark.parametrize("reason", ["", "   ", None, 42])
+def test_hypothesis_confidence_requires_an_explanation(reason):
+    verdict = copy.deepcopy(GOOD_VERDICT)
+    verdict["hypotheses"][1]["confidence_reason"] = reason
+    assert any("confidence_reason" in problem for problem in validate_verdict(verdict))
+
+
+def test_agent_rejects_invalid_confidence_and_preserves_valid_estimates():
+    invalid = copy.deepcopy(GOOD_VERDICT)
+    invalid["hypotheses"][1]["confidence_estimate"] = 85
+    client = FakeClient(
+        [
+            _resp([_call("first", "submit_verdict", invalid)]),
+            _resp([_call("retry", "submit_verdict", GOOD_VERDICT)]),
+        ]
+    )
+    record = investigator.Investigation(client=client).run()
+    assert record["status"] == "completed"
+    assert record["verdict"]["hypotheses"][1]["confidence_estimate"] == 0.85
+    assert any(event["type"] == "verdict_rejected" for event in record["trace"])
+    saved = investigator.load(record["id"])
+    assert saved["verdict"] == GOOD_VERDICT
+
+
+def test_gateway_can_omit_an_unassessed_nullable_estimate():
+    verdict = copy.deepcopy(GOOD_VERDICT)
+    for hypothesis in verdict["hypotheses"]:
+        hypothesis.pop("confidence_estimate")
+        hypothesis["confidence_reason"] = "Not enough evidence to assess confidence."
+    client = FakeClient([_resp([_call("submit", "submit_verdict", verdict)])])
+    record = investigator.Investigation(client=client).run()
+    assert record["status"] == "completed"
+    assert all(
+        hypothesis["confidence_estimate"] is None
+        for hypothesis in record["verdict"]["hypotheses"]
+    )

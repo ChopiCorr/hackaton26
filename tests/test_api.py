@@ -1,5 +1,7 @@
 """HTTP API tests; the investigation endpoint runs with a scripted fake LLM client."""
 
+import copy
+import json
 import time
 
 import pytest
@@ -100,6 +102,8 @@ def test_investigation_lifecycle(client, tmp_investigations, monkeypatch):
         time.sleep(0.1)
     assert body["status"] == "completed"
     assert body["verdict"]["root_cause"]["component"] == "module 3 coolant valve"
+    assert body["verdict"]["hypotheses"][1]["confidence_estimate"] == 0.85
+    assert body["verdict"]["hypotheses"][1]["confidence_reason"]
     assert "case" not in body
     # Tool results are stripped unless asked for, and `since` pages the trace.
     results = [e for e in body["trace"] if e["type"] == "tool_result"]
@@ -152,3 +156,31 @@ def test_modules_endpoint(client):
     assert len(body["modules"]) == config.N_MODULES
     assert body["summary"]["FAULT"] == [3]
     assert {"layout_row", "layout_col", "findings"} <= set(body["modules"][0])
+
+
+def test_saved_legacy_report_is_returned_without_fabricated_confidence(
+    client, tmp_investigations
+):
+    verdict = copy.deepcopy(GOOD_VERDICT)
+    for hypothesis in verdict["hypotheses"]:
+        hypothesis.pop("confidence_estimate")
+        hypothesis.pop("confidence_reason")
+    path = tmp_investigations / "legacy-confidence.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "legacy-confidence",
+                "status": "completed",
+                "verdict": verdict,
+                "trace": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    response = client.get("/investigations/legacy-confidence")
+    assert response.status_code == 200
+    assert response.json()["verdict"] == verdict
+    assert all(
+        "confidence_estimate" not in hypothesis
+        for hypothesis in response.json()["verdict"]["hypotheses"]
+    )

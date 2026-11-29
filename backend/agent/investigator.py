@@ -263,6 +263,12 @@ class Investigation:
             ), None
 
         if name == VERDICT_TOOL["name"]:
+            # Nullable fields become optional in the gateway schema. Omission is unknown,
+            # never a fabricated numerical confidence or a conversion from status.
+            if isinstance(args.get("hypotheses"), list):
+                for hypothesis in args["hypotheses"]:
+                    if isinstance(hypothesis, dict):
+                        hypothesis.setdefault("confidence_estimate", None)
             problems = validate_verdict(args)
             if problems:
                 self._emit({"type": "verdict_rejected", "problems": problems})

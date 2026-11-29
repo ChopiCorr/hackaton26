@@ -34,11 +34,22 @@ Distinguish a trigger (a condition under which the problem appears) from a root 
 also present when everything was normal.
 4. Use the tools efficiently. Call independent tools in parallel. Drill into specific \
 events with get_trip_anomalies(event_id=...) when timestamps matter.
-5. Quote only numbers that tools returned, with units and timestamps or event ids. \
-Never invent values. If the data cannot settle a question, say so and name the \
+5. Quote only measured numbers that tools returned, with units and timestamps or event ids. \
+Never invent measurements. If the data cannot settle a question, say so and name the \
 measurement that would.
 6. Be explicit about the synthetic nature of module and cell channels where it limits \
 a conclusion.
+7. For every hypothesis provide confidence_estimate from 0 to 1: your subjective, \
+uncalibrated confidence that its statement is a valid causal explanation or contributing \
+factor. It is NOT confidence that the assigned status is correct: a refuted hypothesis \
+should have low confidence in the hypothesis itself, not high confidence in its refutation. \
+Assess each hypothesis separately; causes and contributing factors can coexist, so do \
+not normalize estimates to sum to 1. Base estimates on both supporting and contradicting \
+tool evidence and its coverage; do not convert anomaly scores or high/medium/low labels \
+into percentages or assign fixed values by status. Use JSON null (or omit the optional \
+estimate if the gateway schema requires that) when evidence is insufficient to assess \
+confidence. Always give confidence_reason explaining the estimate or missing evidence. \
+These estimates are explicitly your assessment, not measurements or calibrated fault probabilities.
 
 When the investigation is complete, call submit_verdict exactly once. The verdict must \
 cover every hypothesis you considered, with its status and the evidence for and \
@@ -126,6 +137,17 @@ VERDICT_TOOL = {
                             ],
                         },
                         "reasoning": _STR,
+                        "confidence_estimate": {
+                            "type": ["number", "null"],
+                            "minimum": 0,
+                            "maximum": 1,
+                            "description": "Subjective confidence that the hypothesis is a valid causal explanation or contributor, not confidence in refuting it. Not calibrated; independent assessment per hypothesis, no sum constraint. Null if evidence is insufficient.",
+                        },
+                        "confidence_reason": {
+                            **_STR,
+                            "minLength": 1,
+                            "description": "Briefly justify confidence using supporting/contradicting tool evidence and missing data; always explain an unassessed estimate.",
+                        },
                     },
                     "required": [
                         "id",
@@ -135,6 +157,8 @@ VERDICT_TOOL = {
                         "evidence",
                         "status",
                         "reasoning",
+                        "confidence_estimate",
+                        "confidence_reason",
                     ],
                     "additionalProperties": False,
                 },
@@ -273,6 +297,13 @@ def _schema_problems(value, schema: dict, path: str) -> list[str]:
     )
     if not valid_type:
         return [f"{path} must have type {kind}"]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return [f"{path} must be >= {schema['minimum']}"]
+        if "maximum" in schema and value > schema["maximum"]:
+            return [f"{path} must be <= {schema['maximum']}"]
+    if isinstance(value, str) and len(value.strip()) < schema.get("minLength", 0):
+        return [f"{path} must not be empty"]
     return []
 
 

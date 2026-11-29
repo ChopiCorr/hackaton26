@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Fingerprint, Play, FlaskConical, History } from "lucide-react";
 import { api, useData } from "./data";
+import { HypothesisConfidence } from "./HypothesisConfidence";
 
 function Verdict({ v, openEvent, events }) {
   const cause = v.root_cause || {};
@@ -20,6 +21,11 @@ function Verdict({ v, openEvent, events }) {
       </section>
       <section className="card report">
         <h2>Hypothesis review</h2>
+        <p className="confidence-note">
+          Confidence is the agent's uncalibrated assessment of each hypothesis
+          based on the evidence. Hypotheses can overlap; estimates do not need to
+          add up to 100%.
+        </p>
         {v.hypotheses?.map((h) => (
           <details className="hypothesis" key={h.id}>
             <summary>
@@ -27,10 +33,19 @@ function Verdict({ v, openEvent, events }) {
                 <span className="eyebrow">
                   {h.kind} · {h.status}
                 </span>
-                <span className="hypothesis-title">{h.statement}</span>
+                <span className="hypothesis-heading">
+                  <span className="hypothesis-title">{h.statement}</span>
+                  <HypothesisConfidence hypothesis={h} />
+                </span>
               </span>
             </summary>
             <p>{h.reasoning}</p>
+            {h.confidence_reason && (
+              <p className="confidence-reason">
+                <strong>Confidence assessment: </strong>
+                {h.confidence_reason}
+              </p>
+            )}
             {h.evidence?.map((e, i) => (
               <blockquote key={i}>
                 <strong>
