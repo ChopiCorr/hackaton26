@@ -56,9 +56,8 @@ def score(verdict: dict, truth: dict | None = None) -> dict:
         (
             "root_cause",
             5,
-            bool(re.search(r"fast.?charg|\bdc\b|dcfc", full_cause))
-            and bool(re.search(r"hill|climb|elevation|uphill|gradient", full_cause)),
-            "trigger: DC fast charging after hill climbs",
+            bool(re.search(r"fast.?charg|\bdc\b|dcfc|charge current", full_cause)),
+            "trigger: DC fast charging (high charge current)",
         ),
         ("root_cause", 3, onset_ok, "onset dated within 3 days"),
         ("bias", 6, len(verdict["hypotheses"]) >= 3, "at least three hypotheses"),

@@ -62,6 +62,10 @@ PACK_KWH = 21.6  # BMW i3 60 Ah pack (gross)
 # --- Driver habits ---
 DCFC_ELEVATION_GAIN_M = 45.0
 DCFC_IF_SOC_BELOW = 0.65
+# Occasional fast charge after a flat commute: a control group that separates the
+# effect of fast charging itself from fast charging right after a hill climb.
+DCFC_FLAT_IF_SOC_BELOW = 0.70
+DCFC_FLAT_PROB = 0.35
 DCFC_TARGET_SOC = 0.90
 EMERGENCY_DCFC_SOC = 0.25
 AC_IF_SOC_BELOW = 0.75  # the 60 Ah i3 is plugged in most evenings
@@ -465,7 +469,16 @@ def build(
         last_of_day = nxt.normalize() != end.normalize()
         kind = None
         hill = trip["elevation_gain_m"] >= DCFC_ELEVATION_GAIN_M
-        if (hill and st.soc < DCFC_IF_SOC_BELOW) or st.soc < EMERGENCY_DCFC_SOC:
+        flat_dcfc = (
+            not hill
+            and st.soc < DCFC_FLAT_IF_SOC_BELOW
+            and rng.random() < DCFC_FLAT_PROB
+        )
+        if (
+            (hill and st.soc < DCFC_IF_SOC_BELOW)
+            or flat_dcfc
+            or st.soc < EMERGENCY_DCFC_SOC
+        ):
             kind, gap, target = "dcfc", float(rng.uniform(4, 10)), DCFC_TARGET_SOC
         elif last_of_day and st.soc < AC_IF_SOC_BELOW:
             kind, gap, target = "ac", float(rng.uniform(60, 120)), AC_TARGET_SOC
@@ -587,7 +600,11 @@ def _ground_truth(sim: Simulator, ev: pd.DataFrame) -> dict:
         "fault_module": sim.fault_module,
         "fault_start": sim.fault_start,
         "stuck_valve_fraction": STUCK_VALVE_FRACTION,
-        "trigger": "DC fast charging right after trips with large elevation gain",
+        "trigger": (
+            "DC fast charging (high charge current); preceding hill climbs are not "
+            "required - flat-trip fast charges after the fault overheat module "
+            f"{sim.fault_module} too"
+        ),
         "mechanism": [
             (
                 f"Low coolant flow through module {sim.fault_module} -> poor heat removal under "
