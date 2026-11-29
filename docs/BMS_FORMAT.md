@@ -10,6 +10,11 @@ modelled on what service testers show (fault memory with status and freeze frame
 live cell voltages and module temperatures) so that a real export can be converted
 into it.
 
+For a complete, compact upload fixture, use
+[`examples/upload-demo.bms.json.gz`](examples/upload-demo.bms.json.gz).
+See [`examples/README.md`](examples/README.md) for upload commands, contents, and
+expected evidence. The separate `minimal.bms.json` file demonstrates syntax only.
+
 ## Top level
 
 | Field | Type | Meaning |
