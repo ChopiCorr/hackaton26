@@ -35,6 +35,7 @@ READ_ERRORS = (
     TypeError,
     IndexError,
     NotImplementedError,
+    StopIteration,
     sio.matlab.MatReadError,
 )
 
@@ -164,17 +165,22 @@ def parse_bmw(hz: float) -> None:
 
 def extract_nasa_mats() -> list:
     src = RAW / "nasa_battery"
+    if not src.is_dir():
+        return []
     out = src / "_mat"
-    out.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     for z in sorted(src.glob("*.zip")):
-        with zipfile.ZipFile(z) as zf:
-            for name in zf.namelist():
-                base = Path(name).name
-                if (
-                    base.lower().endswith((".mat", ".txt"))
-                    and not (out / base).exists()
-                ):
-                    (out / base).write_bytes(zf.read(name))
+        try:
+            with zipfile.ZipFile(z) as zf:
+                for name in zf.namelist():
+                    base = Path(name).name
+                    if (
+                        base.lower().endswith((".mat", ".txt"))
+                        and not (out / base).exists()
+                    ):
+                        (out / base).write_bytes(zf.read(name))
+        except zipfile.BadZipFile:
+            print(f"  {z.name}: not a valid zip archive, skipping")
     return sorted(out.glob("B*.mat"))
 
 
@@ -184,6 +190,18 @@ def scalar(v) -> float:
         return np.nan
     x = v[0]
     return float(np.abs(x)) if np.iscomplexobj(x) else float(x)
+
+
+CAP_COLS = [
+    "battery",
+    "cycle_index",
+    "discharge_n",
+    "ambient_c",
+    "capacity_ah",
+    "temp_max_c",
+    "duration_s",
+]
+IMP_COLS = ["battery", "cycle_index", "impedance_n", "ambient_c", "re_ohm", "rct_ohm"]
 
 
 def parse_nasa_cell(path: Path):
@@ -241,8 +259,13 @@ def parse_nasa() -> None:
         caps.append(c)
         imps.append(i)
         print(f"  {f.stem}: {len(c)} discharges, {len(i)} impedance measurements")
-    cap = pd.concat(caps, ignore_index=True)
-    imp = pd.concat(imps, ignore_index=True)
+    caps = [c for c in caps if not c.empty]
+    imps = [i for i in imps if not i.empty]
+    if not caps and not imps:
+        print("NASA: no cell could be parsed, skipping")
+        return
+    cap = pd.concat(caps, ignore_index=True) if caps else pd.DataFrame(columns=CAP_COLS)
+    imp = pd.concat(imps, ignore_index=True) if imps else pd.DataFrame(columns=IMP_COLS)
 
     # outliers: zero/negative/absurd resistances
     imp = imp[
