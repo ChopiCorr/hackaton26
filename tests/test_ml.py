@@ -53,8 +53,10 @@ def test_residual_separates_faulty_module(scored, truth):
         (scored["start"] >= truth["fault_start"]) & (scored["type"] == "dcfc")
     ]
     by_module = after.groupby("module")["heating_residual_k"].mean()
-    assert by_module[truth["fault_module"]] > 5
-    assert by_module.drop(truth["fault_module"]).abs().max() < 1.5
+    noise = ml_baseline.get_baseline().residual_std_k
+    # The faulty module heats far above the healthy prediction; the others stay near it.
+    assert by_module[truth["fault_module"]] > 4 * noise
+    assert by_module.drop(truth["fault_module"]).abs().max() < 3 * noise
 
 
 def test_anomaly_detector_rates(scored, truth):
@@ -78,11 +80,13 @@ def test_tools_expose_ml_evidence(scored):
     ranking = tools.get_trip_anomalies()
     assert "holdout_r2" in ranking["meta"]["ml_model"]
     assert ranking["summary"]["ml_anomalous_events_by_module"]["3"] > 10
-    detail = tools.get_trip_anomalies(event_id="E088")
+    onset = tools._ml_onset(3)
+    first_dc = scored[(scored["type"] == "dcfc") & (scored["start"] >= onset)]
+    detail = tools.get_trip_anomalies(event_id=first_dc["event_id"].iloc[0])
     assert detail["modules"][2]["ml_anomalous"] is True
     history = tools.compare_with_history()
     assert history["split"]["source"].startswith("ML")
     m3 = history["ml_heating_residual_by_module"][2]
-    assert (
-        m3["after"]["dcfc_mean_residual_k"] > 5 > m3["before"]["dcfc_mean_residual_k"]
-    )
+    noise = ml_baseline.get_baseline().residual_std_k
+    assert m3["after"]["dcfc_mean_residual_k"] > 4 * noise
+    assert abs(m3["before"]["dcfc_mean_residual_k"]) < noise

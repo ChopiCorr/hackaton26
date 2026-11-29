@@ -139,6 +139,9 @@ class Investigation:
         self.trace: list[dict] = []
         self.usage = {"input": 0, "output": 0}
         self.models_used: set[str] = set()
+        from backend.analytics.cases import active_id
+
+        self.case_id = active_id()
 
     def _emit(self, event: dict) -> None:
         event = {"t": datetime.now(UTC).isoformat(timespec="seconds"), **event}
@@ -331,6 +334,7 @@ class Investigation:
         return {
             "id": self.id,
             "status": self._state["status"],
+            "case_id": self.case_id,
             "model_requested": self.model,
             "models_used": sorted(self.models_used),
             "effort": self.effort,

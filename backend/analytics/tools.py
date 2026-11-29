@@ -32,7 +32,7 @@ warnings.filterwarnings(
 HILL_GAIN_M = 45.0
 QUICK_GAP_MIN = 15.0
 # Positions (1-based cells) of the two temperature sensors in every module.
-SENSOR_CELLS = (2, 14)
+SENSOR_CELLS = config.SENSOR_CELLS
 
 SOURCES = {
     "telemetry": "artifacts/scenario/telemetry.parquet",
@@ -43,7 +43,8 @@ SOURCES = {
 COMMON_LIMITATIONS = [
     (
         "Module and cell channels are synthetic: real BMW i3 drive cycles replayed through a "
-        "96-cell digital twin (6 modules x 16 cells, assumed topology)."
+        f"{config.N_CELLS}-cell digital twin ({config.N_MODULES} modules x "
+        f"{config.CELLS_PER_MODULE} cells, BMW i3 pack layout)."
     ),
     "Temperature sensors have 0.5 degC resolution and occasional dropped samples.",
 ]
@@ -95,7 +96,7 @@ def _iso(ts) -> str:
 def _r(x, nd=2):
     if x is None or (isinstance(x, float) and not np.isfinite(x)):
         return None
-    return round(float(x), nd)
+    return round(float(x), nd) + 0.0  # + 0.0 turns -0.0 into 0.0
 
 
 def _meta(
@@ -154,6 +155,16 @@ def _ml_onset(module: int) -> pd.Timestamp | None:
     return None
 
 
+def _module_check() -> dict:
+    """Measured symptoms per module (no causes); see module_check.py."""
+    try:
+        from backend.analytics.module_check import compact
+
+        return compact()
+    except (ValueError, OSError, KeyError) as e:
+        return {"error": f"module check unavailable: {e}"}
+
+
 def _event_rows(s: Scenario) -> dict[str, np.ndarray]:
     return {
         k: np.asarray(v)
@@ -162,7 +173,7 @@ def _event_rows(s: Scenario) -> dict[str, np.ndarray]:
 
 
 def _cell_temps(s: Scenario, rows: np.ndarray, module: int) -> np.ndarray:
-    """Interpolate cell temperatures between the two module sensors (rows x 16)."""
+    """Interpolate cell temperatures between the two module sensors (rows x cells)."""
     t1 = s.tel[f"mod{module}_t1_c"].to_numpy(dtype=float)[rows]
     t2 = s.tel[f"mod{module}_t2_c"].to_numpy(dtype=float)[rows]
     t1 = np.where(np.isnan(t1), t2, t1)
@@ -290,6 +301,7 @@ def get_trip_anomalies(event_id: str | None = None, top_n: int = 8) -> dict:
             },
             "period": [_iso(s.ev["start"].min()), _iso(s.ev["end"].max())],
         },
+        "module_check": _module_check(),
         "dtc_overview": [
             {
                 "code": r.code,
@@ -592,7 +604,7 @@ def check_cell_health(module: int, cell: int) -> dict:
             },
             [
                 "Resistance from 5-s steps includes some fast polarization.",
-                "LG 3 Ah calibration is scaled to 120 Ah by capacity ratio.",
+                "LG 3 Ah calibration is scaled to the 60 Ah BMW i3 cell by capacity ratio.",
                 "Cell temperatures are interpolated between two sensors per module.",
             ],
             interval=[_iso(trips["start"].min()), _iso(trips["end"].max())],
@@ -726,8 +738,18 @@ def correlate_external_factors(
         f"module_{mm}": _r(_spearman(tr["gain"], tr[f"m{mm}"]), 2) for mm in mods
     }
 
+    ac = [x for x in sessions if x["type"] == "ac"]
+    ac_rise = np.array([x["module_temp_rise_k"] for x in ac], dtype=float)
     return {
-        "charging_sessions": sessions,
+        "dcfc_sessions": [x for x in sessions if x["type"] == "dcfc"],
+        "ac_sessions_summary": {
+            "n": len(ac),
+            "mean_module_temp_rise_k": [_r(v, 1) for v in ac_rise.mean(axis=0)]
+            if len(ac)
+            else None,
+            "derated": sum(x["derated"] for x in ac),
+            "module_temp_high": sorted({m for x in ac for m in x["module_temp_high"]}),
+        },
         "dcfc_spearman_temp_rise_vs_factor": corr,
         "dcfc_after_hill_and_quick": {
             "definition": f"previous trip gain >= {HILL_GAIN_M:.0f} m and charging started "
@@ -782,7 +804,10 @@ def _session_cooling(s: Scenario, rows_by_event: dict) -> pd.DataFrame:
             tout = s.tel[f"mod{m + 1}_coolant_out_c"].to_numpy(dtype=float)[ch]
             with np.errstate(all="ignore"):
                 rise = np.nanmax(s.mod_temp[ch, m]) - np.nanmean(s.mod_temp[ch[:6], m])
-                ok = (tm - t_in[ch]) > 3.0
+                # Only where cooling is requested (valve commanded >= 50 %): with the valve
+                # almost closed even a healthy module leaves coolant at module temperature.
+                cmd = s.tel[f"mod{m + 1}_valve_cmd_pct"].to_numpy(dtype=float)[ch]
+                ok = ((tm - t_in[ch]) > 3.0) & (cmd >= 50.0)
                 pickup = np.nanmedian(
                     (tout[ok] - t_in[ch][ok]) / (tm[ok] - t_in[ch][ok])
                 )
@@ -989,8 +1014,9 @@ def compare_with_history(
             ["events", "telemetry", "dtc"],
             {
                 "heating_vs_other_modules": "ratio of module K/(kA^2*s) to the median module",
-                "coolant_pickup_ratio": "(T_out - T_in)/(T_sensor1 - T_in); near 1 = coolant "
-                "leaves at module temperature (little flow), lower = flowing coolant",
+                "coolant_pickup_ratio": "(T_out - T_in)/(T_sensor1 - T_in) while the valve is "
+                "commanded >= 50 %; near 1 = coolant leaves at module temperature (little "
+                "flow), lower = flowing coolant",
                 "range": "km extrapolated to 100% SOC",
             },
             [
@@ -1024,14 +1050,16 @@ TOOL_SPECS = [
             "coolant outlet, balancing minutes, DTC timeline and a 12-point series. "
             "Includes ML evidence: each module's heating residual vs a healthy-baseline "
             "model (scikit-learn, trained on the vehicle's own healthy history) and an "
-            "Isolation Forest anomaly flag."
+            "Isolation Forest anomaly flag. The ranking also contains a module check: "
+            "measured symptoms per module and cell compared with the vehicle's healthy "
+            "history and with the other modules (symptoms only, no causes)."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "event_id": {
                     "type": ["string", "null"],
-                    "description": "e.g. E088; null = ranking",
+                    "description": "e.g. E012; null = ranking",
                 },
                 "top_n": {
                     "type": ["integer", "null"],
@@ -1054,8 +1082,8 @@ TOOL_SPECS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "module": {"type": "integer", "description": "1-6"},
-                "cell": {"type": "integer", "description": "1-16"},
+                "module": {"type": "integer", "description": f"1-{N_MOD}"},
+                "cell": {"type": "integer", "description": f"1-{N_CPM}"},
             },
             "required": ["module", "cell"],
             "additionalProperties": False,
@@ -1073,7 +1101,10 @@ TOOL_SPECS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "module": {**_NULLABLE_INT, "description": "1-6 or null for all"},
+                "module": {
+                    **_NULLABLE_INT,
+                    "description": f"1-{N_MOD} or null for all",
+                },
                 "split_date": {
                     "type": ["string", "null"],
                     "description": "YYYY-MM-DD to compare contexts before/after, or null",
@@ -1098,7 +1129,7 @@ TOOL_SPECS = [
             "properties": {
                 "module": {
                     **_NULLABLE_INT,
-                    "description": "1-6 or null to pick automatically",
+                    "description": f"1-{N_MOD} or null to pick automatically",
                 },
                 "split_date": {
                     "type": ["string", "null"],
@@ -1129,7 +1160,7 @@ def main() -> None:
         description="Run one agent tool and print its JSON digest"
     )
     p.add_argument("tool", choices=sorted(TOOL_FUNCTIONS))
-    p.add_argument("args", nargs="*", help="key=value, e.g. module=3 cell=14")
+    p.add_argument("args", nargs="*", help="key=value, e.g. module=3 cell=11")
     ns = p.parse_args()
     args = {}
     for item in ns.args:

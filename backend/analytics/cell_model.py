@@ -5,7 +5,7 @@
 * Open-circuit voltage OCV(SOC): taken from the C/20 discharge at 25 °C, where the
   current is small enough that the terminal voltage approximates OCV.
 
-The LG cell is a 3 Ah cylindrical NMC cell. Values are scaled to a 120 Ah cell by the
+The LG cell is a 3 Ah cylindrical NMC cell. Values are scaled to the 60 Ah BMW i3 cell by the
 capacity ratio, which assumes the same chemistry and current density. This is an
 explicit assumption, reported by the tools as a limitation.
 
@@ -36,7 +36,7 @@ class Calibration:
     nasa_aged_reference: dict
 
     def r_cell_ohm(self, temp_c: np.ndarray | float) -> np.ndarray | float:
-        """Healthy resistance of a 120 Ah cell at the given temperature."""
+        """Healthy resistance of a 60 Ah cell at the given temperature."""
         t_k = np.asarray(temp_c, dtype=float) + 273.15
         r_lg = self.r25_lg_ohm * np.exp(self.arrhenius_b_k * (1.0 / t_k - 1.0 / T25_K))
         return r_lg * config.LG_CAPACITY_AH / config.CELL_CAPACITY_AH

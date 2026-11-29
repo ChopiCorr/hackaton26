@@ -10,13 +10,13 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from backend.agent import investigator
 from backend.agent.cli import load_dotenv
-from backend.analytics import config, ml_baseline, tools
+from backend.analytics import cases, config, module_check, tools
 from backend.api import runs, series
 
 
@@ -29,9 +29,7 @@ def _ensure_scenario() -> None:
     from backend.analytics.scenario import build
 
     build()
-    tools.load_scenario.cache_clear()
-    ml_baseline.get_baseline.cache_clear()
-    ml_baseline.scored_events.cache_clear()
+    cases.reset_caches()
 
 
 @asynccontextmanager
@@ -58,6 +56,38 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+GZIP_MAGIC = bytes([0x1F, 0x8B])
+
+
+async def _read_log(request: Request):
+    """Parse an uploaded ev-bms-log sent as the raw request body (.json or .json.gz)."""
+    import gzip
+
+    from backend.bms import parser
+
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "empty body: send the file as the request body")
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "file larger than 200 MB")
+    try:
+        if body[:2] == GZIP_MAGIC:
+            body = gzip.decompress(body)
+        raw = json.loads(body.decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise HTTPException(
+            422, {"valid": False, "errors": [f"not JSON: {e}"]}
+        ) from None
+    try:
+        log = parser.parse(raw)
+        parser.check_topology(log)
+    except parser.BmsLogError as e:
+        errors = [line.strip() for line in str(e).splitlines()[1:]] or [str(e)]
+        raise HTTPException(422, {"valid": False, "errors": errors}) from None
+    return log
 
 
 def _scenario_ready() -> bool:
@@ -93,6 +123,70 @@ def get_case() -> dict:
     """What the workshop knows: complaint, DTC counts, flagged cell, preliminary diagnosis."""
     _require_scenario()
     return json.loads(config.CASE_JSON.read_text(encoding="utf-8"))
+
+
+# ----------------------------------------------------------------- BMS files & cases
+
+
+@app.post("/bms/validate", tags=["cases"])
+async def validate_bms(request: Request) -> dict:
+    """Check an ev-bms-log file (raw body, .json or .json.gz) without storing it.
+
+    422 with ``{"valid": false, "errors": [...]}`` when the file is invalid."""
+    from backend.bms import parser
+
+    log = await _read_log(request)
+    return {"valid": True, "summary": parser.summary(log)}
+
+
+@app.post("/cases", status_code=201, tags=["cases"])
+async def import_case(request: Request, activate: bool = Query(False)) -> dict:
+    """Validate an ev-bms-log file (raw body) and install it as a case.
+
+    The case id comes from ``vehicle.id``; uploading the same vehicle again replaces it.
+    With ``activate=true`` the new case becomes the active one."""
+    from backend.bms import parser
+
+    log = await _read_log(request)
+    case_id = parser.case_dir_for(log).name
+    if runs.running_count() and case_id == cases.active_id():
+        raise HTTPException(
+            409, "the active case is being investigated; try again later"
+        )
+    parser.install(log, cases.case_dir(case_id))
+    if case_id == cases.active_id():
+        cases.reset_caches()
+    if activate:
+        if runs.running_count():
+            raise HTTPException(
+                409, "an investigation is running; activate the case later"
+            )
+        cases.activate(case_id)
+    return {**cases.describe(case_id), "summary": parser.summary(log)}
+
+
+@app.get("/cases", tags=["cases"])
+def list_cases() -> list[dict]:
+    """The generated scenario and every imported case; ``active`` marks the one in use."""
+    return cases.list_cases()
+
+
+@app.get("/cases/active", tags=["cases"])
+def active_case() -> dict:
+    return cases.describe(cases.active_id())
+
+
+@app.post("/cases/{case_id}/activate", tags=["cases"])
+def activate_case(case_id: str) -> dict:
+    """Make a case active: /case, /modules, /events, /series and new investigations use it.
+
+    The first request after switching retrains the ML baseline (a few seconds)."""
+    if runs.running_count():
+        raise HTTPException(409, "an investigation is running; wait until it finishes")
+    try:
+        return cases.activate(case_id)
+    except KeyError:
+        raise HTTPException(404, f"case {case_id} not found or incomplete") from None
 
 
 @app.get("/tools", tags=["tools"])
@@ -205,8 +299,10 @@ def get_events() -> dict:
 @app.get("/series/event/{event_id}", tags=["series"])
 def get_event_series(
     event_id: str,
-    module: int = Query(3, ge=1, le=config.N_MODULES),
-    cell: int = Query(14, ge=1, le=config.CELLS_PER_MODULE),
+    module: int | None = Query(
+        None, ge=1, le=config.N_MODULES, description="default: flagged"
+    ),
+    cell: int | None = Query(None, ge=1, le=config.CELLS_PER_MODULE),
     max_points: int = Query(400, ge=10, le=5000),
 ) -> dict:
     """One event as time series: current, SOC, module temps, coolant, valve, one cell."""
@@ -215,8 +311,10 @@ def get_event_series(
 
 @app.get("/series/cell", tags=["series"])
 def get_cell_trend(
-    module: int = Query(3, ge=1, le=config.N_MODULES),
-    cell: int = Query(14, ge=1, le=config.CELLS_PER_MODULE),
+    module: int | None = Query(
+        None, ge=1, le=config.N_MODULES, description="default: flagged"
+    ),
+    cell: int | None = Query(None, ge=1, le=config.CELLS_PER_MODULE),
 ) -> dict:
     """Per-trip mean voltage deviation of one cell vs the band of its module peers."""
     return _series(series.cell_trend, module, cell)
@@ -228,6 +326,27 @@ def get_cooling_trend(
 ) -> dict:
     """Per DC session: each module's heating vs the median module and coolant pickup."""
     return _series(series.cooling_trend, module)
+
+
+@app.get("/modules", tags=["modules"])
+def get_modules() -> dict:
+    """Module check: status (OK / WARNING / FAULT) and measured symptoms per module and
+    cell, with the pack layout for a battery map. Symptoms only; causes are the agent's."""
+    _require_scenario()
+    try:
+        result = module_check.run()
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return {
+        "layout": {
+            "modules": config.N_MODULES,
+            "cells_per_module": config.CELLS_PER_MODULE,
+            "rows": -(-config.N_MODULES // config.LAYOUT_COLS),
+            "cols": config.LAYOUT_COLS,
+            "sensor_cells": list(config.SENSOR_CELLS),
+        },
+        **result,
+    }
 
 
 @app.get("/series/ml", tags=["series"])

@@ -21,7 +21,7 @@
    events whose combination of signals has not been seen before, without labels.
 
 Run ``python -m backend.analytics.ml_baseline`` to train, save the models to
-``artifacts/models`` and print the hold-out metrics.
+``<case dir>/models`` and print the hold-out metrics.
 """
 
 import json
@@ -39,9 +39,15 @@ from backend.analytics import config
 
 BASELINE_GAP_DAYS = 30
 SEED = 26
-MODEL_DIR = config.ARTIFACTS_DIR / "models"
-MODEL_FILE = MODEL_DIR / "healthy_baseline.joblib"
-METRICS_FILE = MODEL_DIR / "healthy_baseline_metrics.json"
+
+
+def model_file():
+    return config.MODEL_DIR / "healthy_baseline.joblib"
+
+
+def metrics_file():
+    return config.MODEL_DIR / "healthy_baseline_metrics.json"
+
 
 HEAT_FEATURES = [
     "is_trip",
@@ -97,7 +103,8 @@ def build_features(s) -> pd.DataFrame:
         for m in range(config.N_MODULES):
             t1 = tel[f"mod{m + 1}_t1_c"].to_numpy(dtype=float)[idx]
             tout = tel[f"mod{m + 1}_coolant_out_c"].to_numpy(dtype=float)[idx]
-            ok = (t1 - t_in[idx]) > 3.0
+            cmd = tel[f"mod{m + 1}_valve_cmd_pct"].to_numpy(dtype=float)[idx]
+            ok = ((t1 - t_in[idx]) > 3.0) & (cmd >= 50.0)  # cooling requested
             pickup = (
                 float(
                     np.nanmedian((tout[ok] - t_in[idx][ok]) / (t1[ok] - t_in[idx][ok]))
@@ -250,8 +257,8 @@ def get_baseline() -> Baseline:
     from backend.analytics.tools import load_scenario
 
     stamp = _scenario_stamp()
-    if MODEL_FILE.exists():
-        saved = joblib.load(MODEL_FILE)
+    if model_file().exists():
+        saved = joblib.load(model_file())
         if saved.get("scenario_mtime") == stamp:
             return Baseline(**saved["baseline"])
     baseline = train(load_scenario())
@@ -260,10 +267,10 @@ def get_baseline() -> Baseline:
 
 
 def save(baseline: Baseline, stamp: float) -> None:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
     # Store plain components (not the dataclass) so the file loads from any entry point.
-    joblib.dump({"baseline": vars(baseline), "scenario_mtime": stamp}, MODEL_FILE)
-    METRICS_FILE.write_text(json.dumps(baseline.metrics, indent=2), encoding="utf-8")
+    joblib.dump({"baseline": vars(baseline), "scenario_mtime": stamp}, model_file())
+    metrics_file().write_text(json.dumps(baseline.metrics, indent=2), encoding="utf-8")
 
 
 @lru_cache(maxsize=1)
@@ -280,7 +287,7 @@ def main() -> None:
     baseline = train(load_scenario())
     save(baseline, _scenario_stamp())
     print(json.dumps(baseline.metrics, indent=2))
-    print(f"saved: {MODEL_FILE}")
+    print(f"saved: {model_file()}")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,16 @@ uses DC fast charging immediately after a prolonged uphill drive. Local overheat
 triggers BMS protection measures that mimic cell failure in the scenario, including
 current and balancing restrictions.
 
+**Implementation note.** The pack follows the real BMW i3 60 Ah from the TUM dataset:
+96 cells in series as **8 modules × 12 cells**. A module has no cell #14, so in our
+scenario the BMS flags **cell #11 in module #3** (the cell next to the module terminal);
+the story is otherwise unchanged. Cooling follows the task description (liquid cooling
+with a valve per module); the real i3 pack is refrigerant-cooled.
+
+BMS data can be supplied as an `ev-bms-log` JSON file (`docs/BMS_FORMAT.md`), validated
+and imported with `python -m backend.bms.parser import <file>`; the generated scenario
+can be exported in that format with `python -m backend.bms.export`.
+
 This is the intended synthetic scenario, not an established finding from the real
 datasets. The agent must infer the root cause from evidence; the known scenario
 ground truth must not appear in its inputs. The specific valve failure and BMS

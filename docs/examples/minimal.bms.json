@@ -1,0 +1,52 @@
+{
+  "format": "ev-bms-log",
+  "version": "1.0",
+  "created": "2026-11-29T12:00:00",
+  "vehicle": {"id": "MY-TEST-001", "model": "BMW i3 60 Ah"},
+  "source": {"kind": "bench", "description": "hand-written example file"},
+  "pack": {
+    "chemistry": "NMC",
+    "cell_capacity_ah": 60.0,
+    "cells_in_series": 96,
+    "cooling": "liquid",
+    "modules": [
+      {"id": 1, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 2, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 3, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 4, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 5, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 6, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 7, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true},
+      {"id": 8, "cells": 12, "temp_sensors": [{"id": "t1", "near_cell": 2}, {"id": "t2", "near_cell": 11}], "coolant_valve": true, "coolant_outlet_sensor": true}
+    ]
+  },
+  "customer_complaint": ["Displayed range has dropped."],
+  "events": [
+    {"event_id": "E1", "type": "trip", "start": "2020-07-01T09:00:00", "end": "2020-07-01T09:00:10"}
+  ],
+  "dtcs": [
+    {
+      "code": "CELL_VOLTAGE_DEVIATION",
+      "status": "confirmed",
+      "first_seen": "2020-07-01T09:00:05",
+      "last_seen": "2020-07-01T09:00:05",
+      "occurrences": 1,
+      "module": 3,
+      "cell": 11,
+      "event_id": "E1"
+    }
+  ],
+  "signals": {
+    "sample_period_s": 5,
+    "t": ["2020-07-01T09:00:00", "2020-07-01T09:00:05", "2020-07-01T09:00:10"],
+    "event_id": ["E1", "E1", "E1"],
+    "channels": [
+      {"name": "pack_current", "unit": "A", "values": [-50.0, -80.0, -40.0]},
+      {"name": "pack_soc", "unit": "%", "values": [80.0, 79.9, 79.8]},
+      {"name": "ambient_temp", "unit": "degC", "values": [22.0, 22.0, 22.0]},
+      {"name": "coolant_inlet_temp", "unit": "degC", "values": [22.0, 22.0, 22.0]},
+      {"name": "module_temp", "unit": "degC", "module": 3, "sensor": "t2", "values": [25.0, 25.5, null]},
+      {"name": "cell_voltage", "unit": "V", "module": 3, "cell": 11, "values": [3.85, 3.84, 3.85]}
+    ]
+  }
+}

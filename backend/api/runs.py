@@ -49,6 +49,7 @@ def live_record(inv: investigator.Investigation) -> dict:
     if state is None:  # the thread has not reached run() yet
         return {
             "id": inv.id,
+            "case_id": inv.case_id,
             "status": "starting",
             "model_requested": inv.model,
             "effort": inv.effort,
@@ -76,6 +77,7 @@ def summary(record: dict) -> dict:
     rc = v.get("root_cause") or {}
     return {
         "id": record["id"],
+        "case_id": record.get("case_id"),
         "status": record["status"],
         "model": record.get("model_requested"),
         "effort": record.get("effort"),
@@ -102,3 +104,8 @@ def list_all() -> list[dict]:
             except json.JSONDecodeError, UnicodeDecodeError:
                 continue
     return [summary(r) for r in live + saved]
+
+
+def running_count() -> int:
+    with _lock:
+        return len(_running)
