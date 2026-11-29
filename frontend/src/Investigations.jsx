@@ -7,15 +7,13 @@ function Verdict({ v, openEvent, events }) {
   const repair = v.workshop_repair_assessment;
   return (
     <>
-      <section className="card report">
-        <div className="eyebrow">
-          <Fingerprint size={15} /> AGENT VERDICT
+      <section className="card report diagnosis" aria-label="Agent diagnosis">
+        <div className="eyebrow verdict-label">
+          <Fingerprint size={18} /> AGENT DIAGNOSIS
         </div>
         <h2>{cause.statement}</h2>
-        <p>{v.case_summary}</p>
         <div className="tags">
           <b>{cause.confidence} confidence</b>
-          {cause.component && <b>{cause.component}</b>}
         </div>
         {cause.onset && <p>Onset · {cause.onset}</p>}
         {cause.trigger && <p>Trigger · {cause.trigger}</p>}
@@ -23,11 +21,15 @@ function Verdict({ v, openEvent, events }) {
       <section className="card report">
         <h2>Hypothesis review</h2>
         {v.hypotheses?.map((h) => (
-          <article key={h.id}>
-            <div className="eyebrow">
-              {h.kind} · {h.status}
-            </div>
-            <h3>{h.statement}</h3>
+          <details className="hypothesis" key={h.id}>
+            <summary>
+              <span className="hypothesis-summary">
+                <span className="eyebrow">
+                  {h.kind} · {h.status}
+                </span>
+                <span className="hypothesis-title">{h.statement}</span>
+              </span>
+            </summary>
             <p>{h.reasoning}</p>
             {h.evidence?.map((e, i) => (
               <blockquote key={i}>
@@ -40,67 +42,76 @@ function Verdict({ v, openEvent, events }) {
                 </small>
               </blockquote>
             ))}
-          </article>
+          </details>
         ))}
       </section>
       <section className="card report">
-        <h2>Causal chain</h2>
-        <ol>
-          {v.causal_chain?.map((s) => (
-            <li key={s.step}>
-              <strong>{s.description}</strong>
-              <p>{s.evidence}</p>
-              <small>{s.when}</small>
-            </li>
+        <details className="causal-chain">
+          <summary>Causal chain</summary>
+          <ol>
+            {v.causal_chain?.map((s) => (
+              <li key={s.step}>
+                <strong>{s.description}</strong>
+                <small>{s.when}</small>
+              </li>
+            ))}
+          </ol>
+          {repair && (
+            <>
+              <h3>Workshop repair assessment</h3>
+              <p>
+                {repair.quoted_repair} ·{" "}
+                {repair.justified ? "Justified" : "Not justified"}
+              </p>
+            </>
+          )}
+          {[
+            ["Recommended actions", v.recommended_actions],
+            ["Missing data", v.missing_data],
+          ].map(
+            ([title, items]) =>
+              items?.length > 0 && (
+                <div key={title}>
+                  <h3>{title}</h3>
+                  <ul>
+                    {items.map((item, i) => (
+                      <li key={i}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ),
+          )}
+          {v.charts?.map((c, i) => (
+            <div key={i}>
+              <strong>{c.title}</strong>
+              {events.some((e) => e.event_id === c.event_id) && (
+                <button onClick={() => openEvent(c.event_id)}>
+                  Inspect {c.event_id}
+                </button>
+              )}
+            </div>
           ))}
-        </ol>
-        {repair && (
-          <>
-            <h3>Workshop repair assessment</h3>
-            <p>
-              {repair.quoted_repair} ·{" "}
-              {repair.justified ? "Justified" : "Not justified"}
-            </p>
-            <p>{repair.reason}</p>
-          </>
-        )}
-        {[
-          ["Recommended actions", v.recommended_actions],
-          ["Missing data", v.missing_data],
-        ].map(
-          ([title, items]) =>
-            items?.length > 0 && (
-              <div key={title}>
-                <h3>{title}</h3>
-                <ul>
-                  {items.map((item, i) => (
-                    <li key={i}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            ),
-        )}
-        {v.charts?.map((c, i) => (
-          <div key={i}>
-            <strong>{c.title}</strong>
-            <p>{c.why}</p>
-            {events.some((e) => e.event_id === c.event_id) && (
-              <button onClick={() => openEvent(c.event_id)}>
-                Inspect {c.event_id}
-              </button>
-            )}
-          </div>
-        ))}
+        </details>
       </section>
     </>
   );
 }
 
-export function Investigations({ health, openEvent, events }) {
+export function Investigations({ openEvent, events, log }) {
+  const [healthRevision, refreshHealth] = useState(0);
+  const healthState = useData("health", healthRevision);
+  const health = healthState.data;
+  useEffect(() => {
+    const timer = setInterval(() => refreshHealth((n) => n + 1), 10000);
+    return () => clearInterval(timer);
+  }, []);
   const [revision, refresh] = useState(0),
-    list = useData("investigations", revision);
+    history = useData(log.caseId ? "investigations" : null, revision);
+  const list = {
+    ...history,
+    data: history.data?.filter((r) => r.case_id === log.caseId),
+  };
   const [chosen, choose] = useState(""),
-    [effort, setEffort] = useState("low"),
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
   const id = chosen || list.data?.[0]?.id;
@@ -143,7 +154,7 @@ export function Investigations({ health, openEvent, events }) {
       const r = await api("investigations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ effort }),
+        body: JSON.stringify({ effort: "max", case_id: log.caseId }),
       });
       choose(r.id);
       refresh((n) => n + 1);
@@ -165,29 +176,31 @@ export function Investigations({ health, openEvent, events }) {
           Test cell degradation, cooling faults and operating conditions against
           the case evidence.
         </p>
+        {healthState.error && (
+          <p role="alert">
+            Cannot check agent configuration. {healthState.error}
+          </p>
+        )}
         <div className="controls">
-          <label>
-            Effort{" "}
-            <select value={effort} onChange={(e) => setEffort(e.target.value)}>
-              <option value="low">Low</option>
-              <option value="high">High</option>
-              <option value="max">Maximum</option>
-            </select>
-          </label>
           <button
             className="primary"
             disabled={
-              busy || !health?.llm_configured || !health?.scenario_ready
+              busy ||
+              !!log.agentNote ||
+              !log.caseId ||
+              !health?.llm_configured ||
+              !health?.scenario_ready
             }
             onClick={launch}
           >
-            <Play size={15} /> {busy ? "Starting…" : "Start investigation"}
+            <Play size={15} /> {busy ? "Starting…" : "Start Investigations"}
           </button>
         </div>
-        {health && !health.llm_configured && (
+        {log.agentNote && <p className="note">{log.agentNote}</p>}
+        {!log.agentNote && health && !health.llm_configured && (
           <p className="note">
-            Agent offline. Configure the LLM API key on the backend to start a
-            run.
+            The backend has no LLM key in its environment. After updating .env,
+            recreate the backend container to apply the configuration.
           </p>
         )}
       </section>
@@ -213,7 +226,9 @@ export function Investigations({ health, openEvent, events }) {
           </select>
         ) : (
           <p>
-            {list.data ? "No saved investigations." : "Loading investigations…"}
+            {list.data || !log.caseId
+              ? "No investigations for this file."
+              : "Loading investigations…"}
           </p>
         )}
         {run && (

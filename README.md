@@ -151,6 +151,22 @@ OpenAI-compatible API (`LLM_BASE_URL`, `LLM_MODEL`, key in `.env`).
 
 ### 3. User interface
 
+Start by dropping a JSON file on the import screen, choosing a file, or opening
+the bundled example. The recording-day filter applies to both the event log and
+the plotted samples. The workspace accepts the project's `ev-bms-log` v1.0
+exports and arrays of prepared BMW i3 measurement rows, for example:
+
+```json
+[
+  {"trip":"TripA01","time_s":0,"battery_current_a":-12,"battery_voltage_v":375},
+  {"trip":"TripA01","time_s":1,"battery_current_a":-18,"battery_voltage_v":374}
+]
+```
+
+For dated rows, supply an ISO datetime in `timestamp` (or `ts`). With elapsed
+seconds only, select by trip. BMW row exports are validated and prepared for charting by the backend.
+Agent runs use full BMS exports and are associated with the uploaded file.
+
 The React workspace shows the workshop case, event telemetry, healthy-baseline
 comparisons and BMS codes. Open **Event log** to inspect a trip or charge.
 **Investigations** loads saved agent reports from the backend and polls active

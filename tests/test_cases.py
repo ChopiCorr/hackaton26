@@ -97,3 +97,19 @@ def test_activate_unknown_or_unsafe_case(client):
 def test_no_switch_while_investigating(client, monkeypatch):
     monkeypatch.setattr(runs, "running_count", lambda: 1)
     assert client.post(f"/cases/{cases.SCENARIO_ID}/activate").status_code == 409
+
+
+def test_uploaded_files_isolate_runs_for_the_same_vehicle(client, tmp_cases):
+    raw = json.loads(EXAMPLE.read_bytes())
+
+    def upload():
+        response = client.post("/cases?by_file=true&activate=true", json=raw)
+        assert response.status_code == 201
+        return response.json()["case_id"]
+
+    first = upload()
+    raw["signals"]["channels"][0]["values"][0] += 1
+    second = upload()
+    assert first != second and upload() == second
+    assert client.post("/investigations", json={"case_id": first}).status_code == 409
+    assert client.get("/series/ml", params={"case_id": first}).status_code == 409

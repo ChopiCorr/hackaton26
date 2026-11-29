@@ -1,18 +1,29 @@
 import React, { useState } from "react";
-import { Activity, Clock3 } from "lucide-react";
-import { useData, eventNames, fmtDate, shortTime } from "./data";
+import { Activity } from "lucide-react";
+import { eventNames, useData } from "./data";
+import { labelFor, millis, timeLabel } from "./log";
 
 const colors = ["#e16f39", "#247c93", "#9481b3"];
 function SeriesChart({ times, lines, unit }) {
   const [point, setPoint] = useState(null);
   const values = lines.flatMap((line) => line.values.filter(Number.isFinite));
   if (!values.length) return <p>No samples available.</p>;
-  const low = Math.floor(Math.min(...values)),
-    high = Math.max(low + 1, Math.ceil(Math.max(...values)));
+  const min = Math.min(...values),
+    max = Math.max(...values);
+  const padding =
+    min === max ? Math.max(Math.abs(min) * 0.01, 0.01) : (max - min) * 0.06;
+  const low = min - padding,
+    high = max + padding;
+  const precision = Math.min(
+    6,
+    Math.max(0, 1 - Math.floor(Math.log10((high - low) / 4))),
+  );
   // Space samples by elapsed time so gaps in the recording keep their true duration.
-  const start = Date.parse(times[0]),
-    elapsed = times.map((t) => (Date.parse(t) - start) / 60000);
+  const start = millis(times[0]),
+    elapsed = times.map((t) => (millis(t) - start) / 1000);
   const duration = Math.max(0.001, elapsed.at(-1));
+  const axisUnit = duration < 120 ? "s" : "min";
+  const scale = axisUnit === "s" ? 1 : 60;
   const x = (i) => 52 + (elapsed[i] / duration) * 636;
   const y = (v) => 166 - ((v - low) / (high - low)) * 140;
   const i = point == null ? null : Math.min(times.length - 1, point);
@@ -30,9 +41,7 @@ function SeriesChart({ times, lines, unit }) {
         viewBox="0 0 710 198"
         role="img"
         aria-label={
-          lines.map((l) => l.name).join(" and ") +
-          " over elapsed minutes, " +
-          unit
+          lines.map((l) => l.name).join(" and ") + " over elapsed time, " + unit
         }
         onPointerMove={(e) => {
           const svg = e.currentTarget;
@@ -63,14 +72,14 @@ function SeriesChart({ times, lines, unit }) {
                 strokeDasharray="4 4"
               />
               <text x="43" y={y(v) + 4} textAnchor="end">
-                {Number(v.toFixed(1))}
+                {Number(v.toFixed(precision))}
               </text>
             </g>
           );
         })}
         {[0, 1, 2, 3, 4].map((j) => (
           <text key={j} x={52 + j * 159} y="189" textAnchor="middle">
-            {Math.round((duration * j) / 4)} min
+            {Number(((duration * j) / (4 * scale)).toFixed(1))} {axisUnit}
           </text>
         ))}
         {lines.map((l, k) => (
@@ -92,105 +101,121 @@ function SeriesChart({ times, lines, unit }) {
               .join(" ")}
           />
         ))}
+        {times.length === 1 &&
+          lines.map(
+            (l, k) =>
+              Number.isFinite(l.values[0]) && (
+                <circle
+                  key={l.name}
+                  cx={x(0)}
+                  cy={y(l.values[0])}
+                  r="4"
+                  fill={colors[k]}
+                />
+              ),
+          )}
         {i !== null && (
           <line x1={x(i)} x2={x(i)} y1="20" y2="166" stroke="#415555" />
         )}
       </svg>
       <div className="readout">
         {i !== null
-          ? shortTime(times[i]) +
+          ? timeLabel(times[i]) +
             " · " +
             lines
               .map((l) => l.name + " " + (l.values[i] ?? "—") + " " + unit)
               .join(" · ")
-          : "Elapsed time (min) · " + unit}
+          : "Elapsed time (" + axisUnit + ") · " + unit}
       </div>
     </div>
   );
 }
 
-export function Telemetry({ events, id, select, flag }) {
-  const [mode, setMode] = useState("Thermal");
-  const { data, error } = useData(
-    id &&
-      "series/event/" +
-        encodeURIComponent(id) +
-        "?module=" +
-        flag.module +
-        "&cell=" +
-        flag.cell,
+export function Telemetry({ log, events, id, select, day, focus }) {
+  const channels = log.signals.channels;
+  const [channelIndex, setChannel] = useState(0);
+  const channel = channels[channelIndex];
+  const chart = useData(
+    id
+      ? "logs/" +
+          log.logId +
+          "/chart?event_id=" +
+          encodeURIComponent(id) +
+          "&channel=" +
+          channelIndex +
+          "&day=" +
+          encodeURIComponent(day)
+      : null,
   );
-  const baseline = useData("series/ml?module=" + flag.module);
-  const eventScore = baseline.data?.events.find((e) => e.event_id === id);
-  let lines = [],
-    unit = "";
-  if (data) {
-    const focus = data.modules.find((m) => m.module === flag.module);
-    if (mode === "Thermal") {
-      unit = "°C";
-      lines = [
-        { name: "Module " + flag.module, values: focus.temp_c },
-        { name: "Coolant inlet", values: data.coolant_in_c },
-      ];
-    } else if (mode === "Cell voltage") {
-      unit = "mV";
-      lines = [
-        {
-          name: data.cell.id + " vs module median",
-          values: data.cell.deviation_mv,
-        },
-      ];
-    } else {
-      unit = "A";
-      lines = [{ name: "Pack current", values: data.pack_current_a }];
-    }
-  }
+  const times = chart.data?.t || [],
+    values = chart.data?.values || [];
+  const baseline = useData(
+    log.caseId && !log.agentNote
+      ? "series/ml?module=" +
+          focus +
+          "&case_id=" +
+          encodeURIComponent(log.caseId)
+      : null,
+  );
+  const score = baseline.data?.events.find((e) => e.event_id === id);
+  const name = labelFor(channel),
+    unit = channel.unit === "degC" ? "°C" : channel.unit;
   return (
     <section className="card chart-card">
-      <div className="card-head">
-        <div>
-          <div className="eyebrow">
-            <Activity size={15} /> SIGNAL ANALYSIS
-          </div>
-          <h2>Event telemetry</h2>
-        </div>
-        <select
-          aria-label="Telemetry event"
-          value={id || ""}
-          onChange={(e) => select(e.target.value)}
-        >
-          {events
-            .slice()
-            .reverse()
-            .map((e) => (
-              <option key={e.event_id} value={e.event_id}>
+      <div className="eyebrow">
+        <Activity size={16} /> SIGNAL ANALYSIS
+      </div>
+      <h2>Event telemetry</h2>
+      <div className="chart-selects">
+        <label>
+          Drive or charge
+          <select value={id || ""} onChange={(e) => select(e.target.value)}>
+            {events.map((e) => (
+              <option value={e.event_id} key={e.event_id}>
                 {e.event_id} · {eventNames[e.type]}
               </option>
             ))}
-        </select>
+          </select>
+        </label>
+        <label>
+          Measurement
+          <select
+            value={channelIndex}
+            onChange={(e) => setChannel(Number(e.target.value))}
+          >
+            {channels.map((c, i) => (
+              <option value={i} key={i}>
+                {labelFor(c)} ({c.unit === "degC" ? "°C" : c.unit})
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
-      <div className="segments">
-        {["Thermal", "Cell voltage", "Pack current"].map((s) => (
-          <button aria-pressed={s === mode} key={s} onClick={() => setMode(s)}>
-            {s}
-          </button>
-        ))}
-      </div>
-      {data ? (
-        <SeriesChart key={id + mode} times={data.t} lines={lines} unit={unit} />
-      ) : (
-        <p role="status">{error || "Loading signal samples…"}</p>
+      {!chart.data && (
+        <p role="status">{chart.error || "Loading measurements…"}</p>
       )}
-      {eventScore && (
+      <SeriesChart
+        key={[id, day, channelIndex].join("/")}
+        times={times}
+        lines={[{ name, values }]}
+        unit={unit}
+      />
+      {times.length > 0 && (
+        <footer>
+          {timeLabel(times[0])} — {timeLabel(times.at(-1))}
+          <span>{log.source.kind}</span>
+        </footer>
+      )}
+      {score && (
         <div className="baseline">
-          <strong>Healthy baseline · Module {flag.module}</strong>
+          <strong>Temperature rise · Module {focus} · full event</strong>
           <span>
-            Temperature rise: {eventScore.measured_rise_k[flag.module]} K
-            observed / {eventScore.predicted_rise_k[flag.module]} K expected
+            {score.measured_rise_k[focus]} K measured /{" "}
+            {score.predicted_rise_k[focus]} K expected
           </span>
           <b>
-            {eventScore.residual_k[flag.module]} K residual ·{" "}
-            {eventScore.anomalous[flag.module]
+            {score.residual_k[focus]} K difference from prediction ·{" "}
+            {score.anomalous[focus]
               ? "Flagged anomaly"
               : "Within detector threshold"}
           </b>
@@ -201,14 +226,9 @@ export function Telemetry({ events, id, select, flag }) {
         </div>
       )}
       {baseline.error && (
-        <p role="status">Baseline unavailable: {baseline.error}</p>
-      )}
-      {data && (
-        <footer>
-          <Clock3 size={14} />
-          {fmtDate(data.start)} · {shortTime(data.start)}–{shortTime(data.end)}{" "}
-          <span>Synthetic telemetry</span>
-        </footer>
+        <p role="status">
+          The healthy-baseline comparison is unavailable for this log.
+        </p>
       )}
     </section>
   );

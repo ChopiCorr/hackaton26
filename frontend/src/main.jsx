@@ -7,6 +7,8 @@ import {
   CircuitBoard,
   Fingerprint,
   Gauge,
+  FileJson,
+  CircleHelp,
   Layers3,
   LayoutDashboard,
   ListFilter,
@@ -16,7 +18,9 @@ import {
   TriangleAlert,
   Waypoints,
 } from "lucide-react";
-import { useData, fmtDate, eventNames, shortTime } from "./data";
+import { useData, fmtDate, eventNames } from "./data";
+import { ImportLog } from "./ImportLog";
+import { timeLabel } from "./log";
 import { Telemetry } from "./Telemetry";
 import { Investigations } from "./Investigations";
 import "./style.css";
@@ -26,66 +30,6 @@ const pages = [
   ["Event log", ListTree],
   ["Investigations", Fingerprint],
 ];
-function Pack({ module }) {
-  return (
-    <svg
-      className="pack"
-      viewBox="0 0 312 150"
-      role="img"
-      aria-label={
-        "Six-module battery schematic. Module " + module + " flagged."
-      }
-    >
-      <g transform="matrix(1,-.22,.61,.78,14,72)">
-        {Array.from({ length: 6 }, (_, i) => {
-          const x = (i % 3) * 76,
-            y = Math.floor(i / 3) * 46,
-            active = i + 1 === module;
-          return (
-            <g
-              key={i}
-              transform={"translate(" + x + "," + y + ")"}
-              stroke={active ? "#ffa470" : "#69a997"}
-            >
-              <path d="M0 0h69v36H0z" fill={active ? "#a1512d" : "#28504c"} />
-              <path d="M0 36h69v7H0z" fill={active ? "#6b3524" : "#193d3b"} />
-              <path d="M69 0v36l0 7V7z" fill="none" />
-              {Array.from({ length: 8 }, (_, j) => (
-                <line
-                  key={j}
-                  x1={5 + j * 8.4}
-                  x2={5 + j * 8.4}
-                  y1="4"
-                  y2="31"
-                  opacity=".55"
-                />
-              ))}
-              <rect
-                x="23"
-                y="12"
-                width="24"
-                height="14"
-                rx="2"
-                fill={active ? "#ffd1aa" : "#a4c9b9"}
-                stroke="none"
-              />
-              <text
-                x="35"
-                y="22"
-                textAnchor="middle"
-                fill="#143733"
-                fontSize="9"
-                fontFamily="monospace"
-              >
-                M0{i + 1}
-              </text>
-            </g>
-          );
-        })}
-      </g>
-    </svg>
-  );
-}
 function Metric({ icon: Icon, label, value, unit, detail, tone }) {
   return (
     <article className="metric">
@@ -152,9 +96,7 @@ function EventLog({ data, inspect }) {
             {rows.map((e) => (
               <tr key={e.event_id}>
                 <td className="mono">{e.event_id}</td>
-                <td>
-                  {fmtDate(e.start)} · {shortTime(e.start)}
-                </td>
+                <td>{timeLabel(e.start)}</td>
                 <td>{eventNames[e.type]}</td>
                 <td>{e.dtc_codes.join(", ") || "—"}</td>
                 <td>
@@ -170,20 +112,91 @@ function EventLog({ data, inspect }) {
   );
 }
 
-function App() {
+const codeNames = {
+  CELL_VOLTAGE_DEVIATION: "Cell voltage differs from its neighbours",
+  MODULE_TEMP_HIGH: "High module temperature",
+  CHARGE_CURRENT_DERATED: "Charging current limited",
+  POWER_LIMIT_ACTIVE: "Driving power limited",
+};
+
+function DiagnosticSignals({ counts, changePage, hasFaultLog }) {
+  const [help, setHelp] = useState(false);
+  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  return (
+    <section className="card codes">
+      <div className="eyebrow">
+        <Radio size={15} /> BMS RECORD
+      </div>
+      <h2>Diagnostic signals</h2>
+      <div
+        className="signal-help"
+        onMouseEnter={() => setHelp(true)}
+        onMouseLeave={() => setHelp(false)}
+        onBlur={() => setHelp(false)}
+      >
+        <button
+          aria-label="About diagnostic signals"
+          aria-expanded={help}
+          aria-describedby={help ? "signals-tip" : undefined}
+          onFocus={() => setHelp(true)}
+          onClick={() => setHelp(true)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setHelp(false);
+          }}
+        >
+          <CircleHelp size={18} />
+        </button>
+        {help && (
+          <div id="signals-tip" role="tooltip">
+            The battery management system (BMS) records unusual readings and
+            protective actions. Counts show how often each signal occurred in
+            the whole file. Inspect the measurements around an event to
+            investigate its cause.
+          </div>
+        )}
+      </div>
+      {entries.map(([code, n]) => (
+        <div key={code} className="code-row">
+          <div>
+            <span>
+              {codeNames[code] || code.replaceAll("_", " ").toLowerCase()}
+            </span>
+            <b>{n}</b>
+          </div>
+          <div className="bar">
+            <i
+              style={{ width: (100 * n) / Math.max(1, entries[0][1]) + "%" }}
+            />
+          </div>
+        </div>
+      ))}
+      {!entries.length && (
+        <p>
+          {hasFaultLog
+            ? "No diagnostic codes recorded."
+            : "This file contains measurements only."}
+        </p>
+      )}
+      <button className="text-btn" onClick={() => changePage("Event log")}>
+        Inspect event log <ListTree size={15} />
+      </button>
+    </section>
+  );
+}
+function Workspace({ log, onReplace }) {
   const [page, setPage] = useState("Overview"),
-    [revision, reload] = useState(0),
+    [day, setDay] = useState(""),
     [selected, select] = useState("");
-  const health = useData("health", revision),
-    file = useData("case", revision),
-    log = useData("events", revision);
-  const c = file.data,
-    events = log.data?.events || [],
-    sym = c?.symptoms_observed_by_workshop,
-    flag = sym?.flagged_cell;
-  const range = sym?.range_at_100pct_km_first_10_trips_vs_last_5;
-  const id = selected || events.at(-1)?.event_id;
+  const health = useData("health");
+  const counts = log.counts,
+    events = log.events;
+  const visible = events.filter((e) => !day || e.days.includes(day));
+  const id = visible.some((e) => e.event_id === selected)
+    ? selected
+    : visible[0]?.event_id;
+  const flag = log.flag;
   function inspect(event) {
+    if (!visible.some((e) => e.event_id === event)) setDay("");
     select(event);
     setPage("Overview");
     requestAnimationFrame(() =>
@@ -192,7 +205,7 @@ function App() {
         ?.scrollIntoView({ block: "center" }),
     );
   }
-  const errors = [health.error, file.error, log.error].filter(Boolean);
+  const numDtcs = Object.values(counts).reduce((a, b) => a + b, 0);
   return (
     <>
       <header className="top">
@@ -203,14 +216,9 @@ function App() {
           IonTrace <span>/</span>
           <small>Battery Forensics</small>
         </div>
-        <div className="online">
-          <i className={health.data ? "ok" : ""} />
-          {health.data
-            ? "API connected"
-            : health.error
-              ? "API offline"
-              : "Connecting"}
-        </div>
+        <button onClick={onReplace}>
+          <FileJson size={16} /> Change log
+        </button>
       </header>
       <aside>
         <div className="navlabel">WORKSPACE</div>
@@ -231,49 +239,62 @@ function App() {
         </nav>
         <div className="aside-bottom">
           <CircuitBoard size={20} />
-          <span>
-            EV diagnostic suite<small>Dr. House agent</small>
-          </span>
+          EV diagnostic suite
         </div>
       </aside>
       <main>
         <div className="crumb">
-          Workspace <ChevronRight size={13} /> <b>{page}</b>
+          <FileJson size={15} />
+          {log.name}
+          <ChevronRight size={13} />
+          {page}
         </div>
         <div className="heading">
           <div>
             <h1>{page === "Overview" ? "Case overview" : page}</h1>
             <p>
-              {page === "Overview"
-                ? "Battery condition, operating history and diagnostic evidence."
-                : page === "Event log"
-                  ? "Inspect the drives and charging sessions behind the case."
-                  : "Review agent runs, competing hypotheses and physical evidence."}
+              {log.vehicle.model}
+              {log.vehicle.id && " · " + log.vehicle.id}
             </p>
           </div>
-          {c && (
-            <div className="date">
-              <CalendarDays size={15} />
-              {fmtDate(c.reported_on)}
-            </div>
-          )}
         </div>
-        {errors.length > 0 && (
-          <div className="card report" role="alert">
-            {errors.join(" · ")}{" "}
-            <button onClick={() => reload((n) => n + 1)}>Retry</button>
+        {page !== "Investigations" && (
+          <div className="day-filter">
+            <CalendarDays size={17} />
+            <label>
+              Recording day{" "}
+              <select
+                value={day}
+                disabled={!log.days.length}
+                onChange={(e) => {
+                  setDay(e.target.value);
+                  select("");
+                }}
+              >
+                <option value="">
+                  {log.days.length ? "All days" : "Elapsed time only"}
+                </option>
+                {log.days.map((d) => (
+                  <option key={d} value={d}>
+                    {fmtDate(d + "T12:00:00")}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <small>
+              {visible.length} {visible.length === 1 ? "event" : "events"}
+            </small>
           </div>
         )}
         {page === "Investigations" ? (
           <Investigations
+            log={log}
             health={health.data}
             openEvent={inspect}
             events={events}
           />
-        ) : !c || !log.data ? (
-          !errors.length && <p>Loading case evidence…</p>
         ) : page === "Event log" ? (
-          <EventLog data={log.data} inspect={inspect} />
+          <EventLog data={{ events: visible }} inspect={inspect} />
         ) : (
           <>
             <section className="case-banner">
@@ -282,88 +303,95 @@ function App() {
                   <ScanLine size={16} /> VEHICLE CASE FILE
                 </div>
                 <h2>
-                  Traction battery <em>/</em> NMC
+                  {log.pack
+                    ? "Traction battery / " + log.pack.chemistry
+                    : "Battery measurements"}
                 </h2>
-                <p>{c.vehicle}</p>
-                <span className="flag">
-                  <span /> BMS flagged · Module {flag.module} / Cell {flag.cell}
-                </span>
+                <p>
+                  {log.pack
+                    ? log.pack.modules.length +
+                      " modules · " +
+                      log.pack.cells_in_series +
+                      " series cells · " +
+                      log.pack.cooling +
+                      " cooling"
+                    : log.vehicle.model + " driving log"}
+                </p>
+                {flag && (
+                  <span className="flag">
+                    BMS flagged · Module {flag.module} / Cell {flag.cell}
+                  </span>
+                )}
               </div>
-              <Pack module={flag.module} />
+              <div className="pack-mark" aria-hidden="true">
+                <CircuitBoard size={64} />
+              </div>
             </section>
             <div className="metrics">
               <Metric
                 icon={Gauge}
-                label="Displayed range"
-                value={range[1]}
-                unit="km"
-                detail={"Previously " + range[0] + " km at full charge"}
+                label="Measurements"
+                value={log.signals.channels.length}
+                unit={
+                  log.signals.channels.length === 1 ? "channel" : "channels"
+                }
+                detail="Recorded in the file"
               />
               <Metric
                 icon={TriangleAlert}
-                label="Diagnostic codes"
-                value={Object.keys(sym.dtc_counts).length}
-                unit="types"
+                label="Diagnostic signals"
+                value={log.caseId ? numDtcs : "—"}
+                unit={log.caseId ? (numDtcs === 1 ? "record" : "records") : ""}
                 detail={
-                  Object.values(sym.dtc_counts).reduce((a, b) => a + b, 0) +
-                  " recorded occurrences"
+                  log.caseId
+                    ? "Across the complete file"
+                    : "No fault memory supplied"
                 }
                 tone="orange"
               />
               <Metric
                 icon={Waypoints}
                 label="Operating history"
-                value={events.length}
-                unit="events"
-                detail="Drive and charging sessions"
+                value={visible.length}
+                unit={visible.length === 1 ? "event" : "events"}
+                detail={
+                  day ? "On the selected day" : "Across the complete file"
+                }
               />
             </div>
             <div className="analysis-layout">
-              <Telemetry events={events} id={id} select={select} flag={flag} />
-              <section className="card codes">
-                <div className="eyebrow">
-                  <Radio size={15} /> BMS RECORD
-                </div>
-                <h2>Diagnostic signals</h2>
-                {Object.entries(sym.dtc_counts).map(([code, n]) => (
-                  <div key={code} className="code-row">
-                    <div>
-                      <span>{code.replaceAll("_", " ").toLowerCase()}</span>
-                      <b>{n}</b>
-                    </div>
-                    <div className="bar">
-                      <i
-                        style={{
-                          width:
-                            (100 * n) /
-                              Math.max(...Object.values(sym.dtc_counts)) +
-                            "%",
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-                <button
-                  className="text-btn"
-                  onClick={() => setPage("Event log")}
-                >
-                  View event log <ListTree size={15} />
-                </button>
-              </section>
+              <Telemetry
+                log={log}
+                events={visible}
+                day={day}
+                id={id}
+                select={select}
+                focus={flag?.module || 1}
+              />
+              <DiagnosticSignals
+                counts={counts}
+                hasFaultLog={!!log.caseId}
+                changePage={setPage}
+              />
             </div>
             <section className="card report">
               <div className="eyebrow">
                 <Layers3 size={15} /> WORKSHOP INTAKE
               </div>
-              <h2>Preliminary diagnosis</h2>
-              <p>{c.workshop_preliminary_diagnosis}</p>
-              <ul>
-                {c.customer_complaint.map((s) => (
-                  <li key={s}>{s}</li>
-                ))}
-              </ul>
+              <h2>Preliminary assessment</h2>
+              <p>
+                {log.workshop_preliminary_diagnosis ||
+                  "No preliminary diagnosis supplied."}
+              </p>
+              {log.customer_complaint?.length > 0 && (
+                <ul>
+                  {log.customer_complaint.map((s, i) => (
+                    <li key={i}>{s}</li>
+                  ))}
+                </ul>
+              )}
               <button onClick={() => setPage("Investigations")}>
-                <Fingerprint size={16} /> Review investigations
+                <Fingerprint size={16} /> Review agent diagnosis
               </button>
             </section>
           </>
@@ -371,5 +399,20 @@ function App() {
       </main>
     </>
   );
+}
+function App() {
+  const [log, setLog] = useState(null),
+    [importing, setImporting] = useState(true);
+  if (importing)
+    return (
+      <ImportLog
+        onOpen={(next) => {
+          setLog(next);
+          setImporting(false);
+        }}
+        cancel={log ? () => setImporting(false) : null}
+      />
+    );
+  return <Workspace log={log} onReplace={() => setImporting(true)} />;
 }
 createRoot(document.getElementById("root")).render(<App />);

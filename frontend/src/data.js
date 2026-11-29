@@ -7,7 +7,8 @@ export async function api(path, options = {}) {
     throw new Error(
       typeof body.detail === "string"
         ? body.detail
-        : "Request failed (HTTP " + response.status + ")",
+        : body.detail?.errors?.join("\n") ||
+            "Request failed (HTTP " + response.status + ")",
     );
   }
   return response.json();

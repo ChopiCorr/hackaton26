@@ -697,3 +697,187 @@ td:first-child {
 .baseline small {
   color: #566b60;
 }
+
+.import-main {
+  margin: 0 auto;
+  max-width: 1020px;
+  padding: clamp(1.25rem, 5vw, 5rem) 1.25rem;
+}
+.import-card {
+  background: white;
+  border: 1px solid #d3ded9;
+  border-radius: 16px;
+  overflow: hidden;
+}
+.import-header {
+  padding: clamp(1.3rem, 4vw, 3rem);
+  background-color: #193b39;
+  background-image:
+    linear-gradient(95deg, #193b39 35%, transparent),
+    linear-gradient(#86c6ad18 1px, transparent 1px),
+    linear-gradient(90deg, #86c6ad18 1px, transparent 1px);
+  background-size:
+    auto,
+    20px 20px,
+    20px 20px;
+  color: white;
+}
+.import-header h1 {
+  margin: 12px 0;
+}
+.import-header .eyebrow {
+  color: #bfebc6;
+}
+.import-header p {
+  color: #d0e1da;
+}
+.dropzone {
+  border: 2px dashed #94b8a7;
+  border-radius: 12px;
+  margin: clamp(1rem, 3vw, 2rem);
+  padding: clamp(1.5rem, 4vw, 3rem) 1rem;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  text-align: center;
+  background: #f5f9f5;
+}
+.dropzone > svg {
+  color: #2b6856;
+}
+.dropzone.drag {
+  background: #dcefe1;
+  border-color: #236649;
+}
+.dropzone p {
+  color: #4c635b;
+}
+.dropzone button {
+  margin-top: 8px;
+}
+.import-links {
+  padding: 0 clamp(1rem, 3vw, 2rem) 1.5rem;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.import-card > [role] {
+  margin: 1rem 2rem;
+  white-space: pre-line;
+}
+.import-error {
+  color: #932e20;
+}
+.day-filter,
+.chart-selects,
+.day-filter label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.day-filter {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.day-filter small {
+  color: #53685c;
+}
+.chart-selects {
+  flex-wrap: wrap;
+  align-items: end;
+  margin: 16px 0;
+}
+.chart-selects label {
+  display: grid;
+  gap: 4px;
+  font-size: 0.85rem;
+  min-width: 0;
+}
+.chart-selects select {
+  max-width: 100%;
+}
+.codes {
+  position: relative;
+}
+.signal-help {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  z-index: 1;
+}
+.signal-help button {
+  padding: 6px;
+  color: #356953;
+  background: white;
+}
+.signal-help [role="tooltip"] {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  width: min(17rem, 76vw);
+  background: #193b39;
+  color: white;
+  border-radius: 7px;
+  padding: 12px;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  box-shadow: 0 6px 18px #152b262a;
+}
+.codes > p {
+  margin: 1rem 0;
+}
+.pack-mark {
+  color: #9bceaa;
+  padding: 0 1rem;
+}
+.report:has(.verdict-label) {
+  background: #fff4ef;
+  border: 1px solid #dbada1;
+  border-left: 5px solid #ae442b;
+}
+.verdict-label {
+  color: #90341f;
+}
+.report:has(.verdict-label) h2 {
+  font-size: 1.55rem;
+}
+.crumb {
+  overflow-wrap: anywhere;
+}
+.day-filter label {
+  flex-wrap: wrap;
+}
+@media (max-width: 500px) {
+  .pack-mark {
+    display: none;
+  }
+  .chart-selects label {
+    width: 100%;
+  }
+  .import-main {
+    padding-top: 1.5rem;
+  }
+  .day-filter {
+    gap: 6px;
+  }
+}
+
+.hypothesis-summary {
+  display: inline-block;
+  vertical-align: top;
+  width: calc(100% - 1.75rem);
+}
+.hypothesis-title {
+  display: block;
+  margin-top: 0.4rem;
+  font-size: 1.08rem;
+  line-height: 1.5;
+}
+.report details.causal-chain {
+  border-top: 0;
+  margin-top: 0;
+  padding-top: 0;
+}
+.causal-chain > summary {
+  font-size: 1.3rem;
+}

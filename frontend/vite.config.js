@@ -12,6 +12,7 @@ export default defineConfig({
     },
   ],
   server: {
+    fs: { allow: [".", "../docs/examples/minimal.bms.json"] },
     watch: { usePolling: true },
     proxy: {
       "/api": {
