@@ -65,6 +65,11 @@ const r = await fetch("/api/bms/validate", { method: "POST", body: file });
 await fetch("/api/cases?activate=true", { method: "POST", body: file });  // 201 case info
 ```
 
+The React importer adds `by_file=true` to use the SHA-256 of the uploaded bytes
+as the case ID. Reopening the same file retrieves its investigation history.
+Supplying this `case_id` in the body of `POST /investigations`, or as a query
+parameter to `GET /series/ml`, returns 409 if another case is active.
+
 `POST /cases` response (also the shape of every item of `GET /cases`):
 
 ```json
@@ -338,3 +343,15 @@ next to the chart.
 ```json
 {"unit": "km at 100% SOC", "weeks": [{"week": "2020-06-29", "km": 271}]}
 ```
+
+## Workspace log processing
+
+POST /logs accepts a raw JSON file containing an ev-bms-log export or prepared
+BMW measurement rows. Validation, event grouping, diagnostic counts and available
+recording days are computed on the server. The response contains logId, optional
+caseId, events, days, counts and channel metadata without sample arrays.
+
+GET /logs/{log_id}/chart?event_id=E1&channel=0&day=2020-07-01 returns t and values
+for the selected event, channel and optional recording day. Long series are reduced
+on the server while preserving bucket extrema and missing samples. Uploaded logs
+are stored under artifacts/uploads and remain available after backend restarts.

@@ -125,6 +125,50 @@ def get_case() -> dict:
     return json.loads(config.CASE_JSON.read_text(encoding="utf-8"))
 
 
+@app.post("/logs", status_code=201, tags=["cases"])
+async def upload_log(request: Request):
+    import hashlib
+    from backend.api import logs
+
+    body = await request.body()
+    if not body or len(body) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413 if body else 400, "Choose a non-empty file smaller than 200 MB")
+    try:
+        raw = json.loads(body.decode("utf-8-sig"))
+        if isinstance(raw, list):
+            data = logs.read_bmw(raw)
+        else:
+            await import_case(request, activate=True, by_file=True)
+            data = raw
+            channels = raw["signals"]["channels"]
+            cells = sum(c["name"] == "cell_voltage" for c in channels)
+            data["caseId"] = hashlib.sha256(body).hexdigest()
+            data["agentNote"] = (
+                "A full set of cell voltages is required for the investigation tools."
+                if cells < raw["pack"]["cells_in_series"] else None
+            )
+        if not data["events"] or not data["signals"]["t"]:
+            raise ValueError("The log needs events and measurement samples.")
+        log_id = hashlib.sha256(body).hexdigest()
+        logs.save(log_id, data)
+        return logs.metadata(log_id)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise HTTPException(422, str(e)) from None
+
+
+@app.get("/logs/{log_id}/chart", tags=["series"])
+def log_chart(
+    log_id: str, event_id: str, channel: int = Query(0, ge=0), day: str = ""
+):
+    from backend.api import logs
+    try:
+        return logs.chart(log_id, event_id, channel, day)
+    except (KeyError, FileNotFoundError):
+        raise HTTPException(404, "Log or event not found") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+
+
 # ----------------------------------------------------------------- BMS files & cases
 
 
@@ -140,7 +184,9 @@ async def validate_bms(request: Request) -> dict:
 
 
 @app.post("/cases", status_code=201, tags=["cases"])
-async def import_case(request: Request, activate: bool = Query(False)) -> dict:
+async def import_case(
+    request: Request, activate: bool = Query(False), by_file: bool = Query(False)
+) -> dict:
     """Validate an ev-bms-log file (raw body) and install it as a case.
 
     The case id comes from ``vehicle.id``; uploading the same vehicle again replaces it.
@@ -148,12 +194,23 @@ async def import_case(request: Request, activate: bool = Query(False)) -> dict:
     from backend.bms import parser
 
     log = await _read_log(request)
-    case_id = parser.case_dir_for(log).name
+    if by_file:
+        # File-scoped cases keep reports for different exports of one vehicle separate.
+        import hashlib
+
+        case_id = hashlib.sha256(await request.body()).hexdigest()
+    else:
+        case_id = parser.case_dir_for(log).name
+    if activate and runs.running_count():
+        raise HTTPException(409, "An investigation is running. Try again when it finishes.")
     if runs.running_count() and case_id == cases.active_id():
         raise HTTPException(
             409, "the active case is being investigated; try again later"
         )
-    parser.install(log, cases.case_dir(case_id))
+    try:
+        parser.install(log, cases.case_dir(case_id))
+    except parser.BmsLogError as e:
+        raise HTTPException(422, str(e)) from None
     if case_id == cases.active_id():
         cases.reset_caches()
     if activate:
@@ -177,7 +234,7 @@ def active_case() -> dict:
 
 
 @app.post("/cases/{case_id}/activate", tags=["cases"])
-def activate_case(case_id: str) -> dict:
+async def activate_case(case_id: str) -> dict:
     """Make a case active: /case, /modules, /events, /series and new investigations use it.
 
     The first request after switching retrains the ML baseline (a few seconds)."""
@@ -218,16 +275,19 @@ def run_tool(name: str, arguments: dict[str, Any] | None = None) -> dict:
 
 
 class StartInvestigation(BaseModel):
+    case_id: str | None = None
     effort: Literal["low", "high", "max"] = Field(
         "low", description="Model reasoning effort; low takes ~1-2 min, high ~10 min"
     )
 
 
 @app.post("/investigations", status_code=202, tags=["investigations"])
-def start_investigation(body: StartInvestigation | None = None) -> dict:
+async def start_investigation(body: StartInvestigation | None = None) -> dict:
     """Start an investigation in the background; poll GET /investigations/{id}."""
     _require_scenario()
     body = body or StartInvestigation()
+    if body.case_id is not None and body.case_id != cases.active_id():
+        raise HTTPException(409, "The active log has changed. Reopen this file before starting a run.")
     try:
         inv = runs.start(body.effort)
     except RuntimeError as e:  # missing API key
@@ -351,11 +411,17 @@ def get_modules() -> dict:
 
 @app.get("/series/ml", tags=["series"])
 def get_ml_trend(
+    case_id: str | None = None,
     module: int | None = Query(None, ge=1, le=config.N_MODULES),
 ) -> dict:
     """ML healthy-baseline residual and anomaly flags per event and module, the model
     card and the ML-detected onset per module."""
-    return _series(series.ml_trend, module)
+    if case_id is not None and case_id != cases.active_id():
+        raise HTTPException(409, "This file is no longer the active case")
+    result = _series(series.ml_trend, module)
+    if case_id is not None and case_id != cases.active_id():
+        raise HTTPException(409, "The active case changed during analysis")
+    return result
 
 
 @app.get("/series/range", tags=["series"])
