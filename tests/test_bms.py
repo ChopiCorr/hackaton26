@@ -93,7 +93,7 @@ def test_invalid_files_are_rejected(raw, mutate):
 
 
 def test_unsupported_topology_is_rejected(raw):
-    log = parser.parse(_broken(raw, lambda b: None))
+    log = parser.parse(copy.deepcopy(raw))
     mods = log.pack.modules
     mods[0].temp_sensors = mods[0].temp_sensors[:1]
     with pytest.raises(parser.BmsLogError):

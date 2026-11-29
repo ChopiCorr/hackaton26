@@ -21,7 +21,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from backend.analytics import config
+from backend.analytics import cases, config
 
 T25_K = 298.15
 
@@ -170,6 +170,7 @@ def save_calibration(cal: Calibration) -> None:
     )
 
 
+@cases.locked
 @lru_cache(maxsize=1)
 def load_calibration() -> Calibration:
     if config.CALIBRATION_JSON.exists():

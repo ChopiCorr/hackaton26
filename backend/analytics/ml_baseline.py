@@ -25,8 +25,12 @@ Run ``python -m backend.analytics.ml_baseline`` to train, save the models to
 """
 
 import json
+import os
+import pickle
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -35,10 +39,13 @@ from sklearn.ensemble import GradientBoostingRegressor, IsolationForest
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import GroupShuffleSplit
 
-from backend.analytics import config
+from backend.analytics import cases, config
+from backend.analytics.numerics import sample_durations, weighted_rms
+from backend.storage import write_json
 
 BASELINE_GAP_DAYS = 30
 SEED = 26
+MODEL_VERSION = 2
 
 
 def model_file():
@@ -91,15 +98,14 @@ def build_features(s) -> pd.DataFrame:
         if len(idx) < 6:
             continue
         e = ev.loc[eid]
-        dt = np.diff(ts[idx]).astype("timedelta64[ms]").astype(float) / 1000.0
-        dt = np.append(dt, np.median(dt) if len(dt) else 5.0)
+        dt = sample_durations(ts[idx])
         i2t = float(np.sum(current[idx] ** 2 * dt) / 1e6)
         dur = float(dt.sum() / 60.0)
         temps = s.mod_temp[idx]  # rows x modules (max of two sensors)
         start = np.nanmean(temps[:6], axis=0)
         rise = np.nanmax(temps, axis=0) - start
         tin = float(np.nanmean(t_in[idx]))
-        p95 = np.percentile(np.abs(s.dev_mv[idx]), 95, axis=0).max(axis=1)  # per module
+        p95 = np.nanmax(np.nanpercentile(np.abs(s.dev_mv[idx]), 95, axis=0), axis=1)
         for m in range(config.N_MODULES):
             t1 = tel[f"mod{m + 1}_t1_c"].to_numpy(dtype=float)[idx]
             tout = tel[f"mod{m + 1}_coolant_out_c"].to_numpy(dtype=float)[idx]
@@ -124,7 +130,7 @@ def build_features(s) -> pd.DataFrame:
                     "is_ac": float(e["type"] == "ac"),
                     "duration_min": dur,
                     "i2t_ka2s": i2t,
-                    "i_rms_a": float(np.sqrt(np.mean(current[idx] ** 2))),
+                    "i_rms_a": weighted_rms(current[idx], dt),
                     "ambient_c": float(np.nanmean(ambient[idx])),
                     "coolant_in_c": tin,
                     "start_temp_c": float(start[m]),
@@ -140,7 +146,11 @@ def build_features(s) -> pd.DataFrame:
                 }
             )
     df = pd.DataFrame(rows)
-    return df[np.isfinite(df["rise_k"])].reset_index(drop=True)
+    if df.empty:
+        raise ValueError("No events have enough samples to calculate heating features")
+    return df[np.isfinite(df[[*HEAT_FEATURES, "rise_k"]]).all(axis=1)].reset_index(
+        drop=True
+    )
 
 
 def baseline_cutoff(s) -> pd.Timestamp:
@@ -214,7 +224,7 @@ def train(s) -> Baseline:
     # Residual spread on held-out events is the honest noise level.
     residual_std = float(np.std(y_te - pred)) or 1.0
 
-    fill = base[ANOMALY_FEATURES].median().to_dict()
+    fill = base[ANOMALY_FEATURES].median().fillna(0.0).to_dict()
     iso = IsolationForest(n_estimators=300, contamination="auto", random_state=SEED)
     x_base = anomaly_matrix(base, fill)
     iso.fit(x_base)
@@ -247,32 +257,72 @@ def train(s) -> Baseline:
     return Baseline(heat, iso, fill, threshold, residual_std, metrics)
 
 
-def _scenario_stamp() -> float:
-    return config.TELEMETRY_PARQUET.stat().st_mtime
+def _scenario_stamp() -> dict:
+    return {
+        str(path): (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in (
+            config.TELEMETRY_PARQUET,
+            config.EVENTS_CSV,
+            config.CASE_JSON,
+            config.CALIBRATION_JSON,
+        )
+        if path.exists()
+    }
 
 
+@cases.locked
 @lru_cache(maxsize=1)
 def get_baseline() -> Baseline:
     """Load the saved models if they match the current scenario, else train and save."""
     from backend.analytics.tools import load_scenario
 
+    scenario = load_scenario()
     stamp = _scenario_stamp()
     if model_file().exists():
-        saved = joblib.load(model_file())
-        if saved.get("scenario_mtime") == stamp:
-            return Baseline(**saved["baseline"])
-    baseline = train(load_scenario())
+        try:
+            saved = joblib.load(model_file())
+            if (
+                saved.get("version") == MODEL_VERSION
+                and saved.get("scenario_mtime") == stamp
+            ):
+                return Baseline(**saved["baseline"])
+        except (
+            OSError,
+            EOFError,
+            ValueError,
+            KeyError,
+            TypeError,
+            pickle.UnpicklingError,
+        ):
+            pass  # An incomplete or incompatible derived model can be rebuilt.
+    baseline = train(scenario)
     save(baseline, stamp)
     return baseline
 
 
-def save(baseline: Baseline, stamp: float) -> None:
+def save(baseline: Baseline, stamp: dict) -> None:
     config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
     # Store plain components (not the dataclass) so the file loads from any entry point.
-    joblib.dump({"baseline": vars(baseline), "scenario_mtime": stamp}, model_file())
-    metrics_file().write_text(json.dumps(baseline.metrics, indent=2), encoding="utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=config.MODEL_DIR, delete=False) as file:
+            temporary = Path(file.name)
+        joblib.dump(
+            {
+                "baseline": vars(baseline),
+                "scenario_mtime": stamp,
+                "version": MODEL_VERSION,
+            },
+            temporary,
+        )
+        os.replace(temporary, model_file())
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    write_json(metrics_file(), baseline.metrics, indent=2)
 
 
+@cases.locked
 @lru_cache(maxsize=1)
 def scored_events() -> pd.DataFrame:
     """Every (event, module) with predicted rise, residual and anomaly score."""

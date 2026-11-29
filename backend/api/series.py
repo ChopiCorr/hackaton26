@@ -133,7 +133,10 @@ def event_series(
                 "temp_c": [_num(v, 1) for v in s.mod_temp[idx, m - 1]],
                 "coolant_out_c": col(f"mod{m}_coolant_out_c", 1),
                 "valve_cmd_pct": col(f"mod{m}_valve_cmd_pct", 0),
-                "balancing": [int(v) for v in tel[f"mod{m}_balancing"].to_numpy()],
+                "balancing": [
+                    None if pd.isna(v) else int(v)
+                    for v in tel[f"mod{m}_balancing"].to_numpy()
+                ],
             }
             for m in range(1, N_MOD + 1)
         ],
@@ -161,15 +164,15 @@ def cell_trend(module: int | None = None, cell: int | None = None) -> dict:
     for e in s.ev[s.ev["type"] == "trip"].itertuples():
         rows = rows_by_event[e.event_id]
         dev = s.dev_mv[rows, m, :]  # rows x cells
-        mean = dev.mean(axis=0)
+        mean = np.nanmean(dev, axis=0)
         peers = np.delete(mean, c)
         points.append(
             {
                 "event_id": e.event_id,
                 "start": _iso(e.start),
                 "cell_mean_dev_mv": _num(mean[c], 1),
-                "peers_p10_mv": _num(np.percentile(peers, 10), 1),
-                "peers_p90_mv": _num(np.percentile(peers, 90), 1),
+                "peers_p10_mv": _num(np.nanpercentile(peers, 10), 1),
+                "peers_p90_mv": _num(np.nanpercentile(peers, 90), 1),
             }
         )
     return {"cell": f"m{module}c{cell}", "unit": "mV vs module median", "trips": points}

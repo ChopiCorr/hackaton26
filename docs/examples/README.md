@@ -2,8 +2,12 @@
 
 ## Complete integration demo
 
-Select **`upload-demo.bms.json.gz`** in the frontend's file picker. The API accepts
-the compressed file directly; do not unzip it or wrap it in a multipart form.
+The compact fixture is **`upload-demo.bms.json.gz`**. The API accepts the compressed
+file directly; do not wrap it in a multipart form.
+
+The current frontend file picker accepts **plain `.json` only**. For a browser
+upload, decompress this fixture or generate `artifacts/bms/upload-demo.bms.json`
+with the command under "Regenerate the fixture" below, then select that file.
 
 This is an explicitly **synthetic** fixture, generated from real BMW i3 drive
 profiles using the project's current simulator. It is suitable for checking

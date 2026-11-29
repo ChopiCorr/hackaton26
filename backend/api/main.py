@@ -7,24 +7,37 @@ The contract is described in ``docs/API.md``.
 
 import json
 import os
+import zlib
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from backend.agent import investigator
 from backend.agent.cli import load_dotenv
 from backend.analytics import cases, config, module_check, tools
+from backend.analytics.validation import analysis_errors
 from backend.api import runs, series
 
 
 def _ensure_scenario() -> None:
     """Generate the synthetic scenario on first start if the datasets are present."""
-    if config.CASE_JSON.exists() and config.TELEMETRY_PARQUET.exists():
+    if config.SCENARIO_DIR != config.DEFAULT_CASE_DIR:
         return
-    if not config.BMW_PARQUET.exists():
+    if not analysis_errors(config.SCENARIO_DIR):
+        return
+    if not all(
+        path.exists()
+        for path in (
+            config.BMW_PARQUET,
+            config.BMW_TRIPS_CSV,
+            config.LG_PARQUET,
+            config.NASA_SUMMARY_CSV,
+        )
+    ):
         return  # /health reports it; data endpoints answer 503
     from backend.analytics.scenario import build
 
@@ -62,12 +75,12 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 GZIP_MAGIC = bytes([0x1F, 0x8B])
 
 
-async def _read_log(request: Request):
-    """Parse an uploaded ev-bms-log sent as the raw request body (.json or .json.gz)."""
+async def _read_json(request: Request):
+    """Decode JSON/gzip consistently for both workspace and BMS uploads."""
     import gzip
 
-    from backend.bms import parser
-
+    if hasattr(request.state, "decoded_json"):
+        return request.state.decoded_json
     body = await request.body()
     if not body:
         raise HTTPException(400, "empty body: send the file as the request body")
@@ -77,10 +90,25 @@ async def _read_log(request: Request):
         if body[:2] == GZIP_MAGIC:
             body = gzip.decompress(body)
         raw = json.loads(body.decode("utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+    except (
+        OSError,
+        EOFError,
+        zlib.error,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as e:
         raise HTTPException(
             422, {"valid": False, "errors": [f"not JSON: {e}"]}
         ) from None
+    request.state.decoded_json = raw
+    return raw
+
+
+async def _read_log(request: Request):
+    """Parse an ev-bms-log from the decoded upload."""
+    from backend.bms import parser
+
+    raw = await _read_json(request)
     try:
         log = parser.parse(raw)
         parser.check_topology(log)
@@ -91,13 +119,15 @@ async def _read_log(request: Request):
 
 
 def _scenario_ready() -> bool:
-    return config.CASE_JSON.exists() and config.TELEMETRY_PARQUET.exists()
+    return not analysis_errors(config.SCENARIO_DIR)
 
 
 def _require_scenario() -> None:
-    if not _scenario_ready():
+    errors = analysis_errors(config.SCENARIO_DIR)
+    if errors:
         raise HTTPException(
-            503, "Scenario not generated; datasets missing in data/processed"
+            422 if config.CASE_JSON.exists() else 503,
+            "Case is not ready for analysis: " + "; ".join(errors),
         )
 
 
@@ -121,32 +151,29 @@ def health() -> dict[str, Any]:
 @app.get("/case", tags=["case"])
 def get_case() -> dict:
     """What the workshop knows: complaint, DTC counts, flagged cell, preliminary diagnosis."""
-    _require_scenario()
-    return json.loads(config.CASE_JSON.read_text(encoding="utf-8"))
+    with cases.case_lock:
+        if not config.CASE_JSON.exists():
+            raise HTTPException(503, "No case is active")
+        return json.loads(config.CASE_JSON.read_text(encoding="utf-8"))
 
 
 @app.post("/logs", status_code=201, tags=["cases"])
 async def upload_log(request: Request):
     import hashlib
+
     from backend.api import logs
 
     body = await request.body()
-    if not body or len(body) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413 if body else 400, "Choose a non-empty file smaller than 200 MB")
     try:
-        raw = json.loads(body.decode("utf-8-sig"))
+        raw = await _read_json(request)
         if isinstance(raw, list):
             data = logs.read_bmw(raw)
         else:
-            await import_case(request, activate=True, by_file=True)
-            data = raw
-            channels = raw["signals"]["channels"]
-            cells = sum(c["name"] == "cell_voltage" for c in channels)
+            log = await _read_log(request)
+            imported = await import_case(request, activate=True, by_file=True)
+            data = log.model_dump(mode="json")
             data["caseId"] = hashlib.sha256(body).hexdigest()
-            data["agentNote"] = (
-                "A full set of cell voltages is required for the investigation tools."
-                if cells < raw["pack"]["cells_in_series"] else None
-            )
+            data["agentNote"] = "; ".join(imported["analysis_errors"]) or None
         if not data["events"] or not data["signals"]["t"]:
             raise ValueError("The log needs events and measurement samples.")
         log_id = hashlib.sha256(body).hexdigest()
@@ -157,13 +184,12 @@ async def upload_log(request: Request):
 
 
 @app.get("/logs/{log_id}/chart", tags=["series"])
-def log_chart(
-    log_id: str, event_id: str, channel: int = Query(0, ge=0), day: str = ""
-):
+def log_chart(log_id: str, event_id: str, channel: int = Query(0, ge=0), day: str = ""):
     from backend.api import logs
+
     try:
         return logs.chart(log_id, event_id, channel, day)
-    except (KeyError, FileNotFoundError):
+    except KeyError, FileNotFoundError:
         raise HTTPException(404, "Log or event not found") from None
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
@@ -201,25 +227,22 @@ async def import_case(
         case_id = hashlib.sha256(await request.body()).hexdigest()
     else:
         case_id = parser.case_dir_for(log).name
-    if activate and runs.running_count():
-        raise HTTPException(409, "An investigation is running. Try again when it finishes.")
-    if runs.running_count() and case_id == cases.active_id():
-        raise HTTPException(
-            409, "the active case is being investigated; try again later"
-        )
-    try:
-        parser.install(log, cases.case_dir(case_id))
-    except parser.BmsLogError as e:
-        raise HTTPException(422, str(e)) from None
-    if case_id == cases.active_id():
-        cases.reset_caches()
-    if activate:
-        if runs.running_count():
-            raise HTTPException(
-                409, "an investigation is running; activate the case later"
-            )
-        cases.activate(case_id)
-    return {**cases.describe(case_id), "summary": parser.summary(log)}
+
+    def install():
+        with cases.case_lock:
+            if runs.running_count() and (activate or case_id == cases.active_id()):
+                raise HTTPException(
+                    409, "An investigation is running. Try again when it finishes."
+                )
+            try:
+                parser.install(log, cases.case_dir(case_id))
+            except parser.BmsLogError as e:
+                raise HTTPException(422, str(e)) from None
+            if activate:
+                cases.activate(case_id)
+            return {**cases.describe(case_id), "summary": parser.summary(log)}
+
+    return await run_in_threadpool(install)
 
 
 @app.get("/cases", tags=["cases"])
@@ -234,16 +257,21 @@ def active_case() -> dict:
 
 
 @app.post("/cases/{case_id}/activate", tags=["cases"])
-async def activate_case(case_id: str) -> dict:
+def activate_case(case_id: str) -> dict:
     """Make a case active: /case, /modules, /events, /series and new investigations use it.
 
     The first request after switching retrains the ML baseline (a few seconds)."""
-    if runs.running_count():
-        raise HTTPException(409, "an investigation is running; wait until it finishes")
-    try:
-        return cases.activate(case_id)
-    except KeyError:
-        raise HTTPException(404, f"case {case_id} not found or incomplete") from None
+    with cases.case_lock:
+        if runs.running_count():
+            raise HTTPException(
+                409, "an investigation is running; wait until it finishes"
+            )
+        try:
+            return cases.activate(case_id)
+        except KeyError:
+            raise HTTPException(
+                404, f"case {case_id} not found or incomplete"
+            ) from None
 
 
 @app.get("/tools", tags=["tools"])
@@ -262,13 +290,14 @@ def list_tools() -> list[dict]:
 @app.post("/tools/{name}", tags=["tools"])
 def run_tool(name: str, arguments: dict[str, Any] | None = None) -> dict:
     """Run one evidence tool directly (same digest the agent receives)."""
-    _require_scenario()
-    if name not in tools.TOOL_FUNCTIONS:
-        raise HTTPException(404, f"unknown tool {name}")
-    try:
-        return tools.run_tool(name, arguments or {})
-    except (ValueError, TypeError) as e:
-        raise HTTPException(422, str(e)) from None
+    with cases.case_lock:
+        _require_scenario()
+        if name not in tools.TOOL_FUNCTIONS:
+            raise HTTPException(404, f"unknown tool {name}")
+        try:
+            return tools.run_tool(name, arguments or {})
+        except (ValueError, KeyError, TypeError) as e:
+            raise HTTPException(422, str(e)) from None
 
 
 # ----------------------------------------------------------------- investigations
@@ -282,18 +311,22 @@ class StartInvestigation(BaseModel):
 
 
 @app.post("/investigations", status_code=202, tags=["investigations"])
-async def start_investigation(body: StartInvestigation | None = None) -> dict:
+def start_investigation(body: StartInvestigation | None = None) -> dict:
     """Start an investigation in the background; poll GET /investigations/{id}."""
-    _require_scenario()
     body = body or StartInvestigation()
-    if body.case_id is not None and body.case_id != cases.active_id():
-        raise HTTPException(409, "The active log has changed. Reopen this file before starting a run.")
-    try:
-        inv = runs.start(body.effort)
-    except RuntimeError as e:  # missing API key
-        if isinstance(e, runs.Busy):
-            raise HTTPException(429, str(e)) from None
-        raise HTTPException(503, str(e)) from None
+    with cases.case_lock:
+        if body.case_id is not None and body.case_id != cases.active_id():
+            raise HTTPException(
+                409,
+                "The active log has changed. Reopen this file before starting a run.",
+            )
+        _require_scenario()
+        try:
+            inv = runs.start(body.effort)
+        except RuntimeError as e:  # missing API key
+            if isinstance(e, runs.Busy):
+                raise HTTPException(429, str(e)) from None
+            raise HTTPException(503, str(e)) from None
     return {
         "id": inv.id,
         "status": "starting",
@@ -341,13 +374,14 @@ def get_investigation(
 
 
 def _series(fn, *args):
-    _require_scenario()
-    try:
-        return fn(*args)
-    except KeyError as e:
-        raise HTTPException(404, f"unknown event {e.args[0]}") from None
-    except ValueError as e:
-        raise HTTPException(422, str(e)) from None
+    with cases.case_lock:
+        _require_scenario()
+        try:
+            return fn(*args)
+        except KeyError as e:
+            raise HTTPException(404, f"unknown event {e.args[0]}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
 
 
 @app.get("/events", tags=["series"])
@@ -392,11 +426,7 @@ def get_cooling_trend(
 def get_modules() -> dict:
     """Module check: status (OK / WARNING / FAULT) and measured symptoms per module and
     cell, with the pack layout for a battery map. Symptoms only; causes are the agent's."""
-    _require_scenario()
-    try:
-        result = module_check.run()
-    except ValueError as e:
-        raise HTTPException(422, str(e)) from None
+    result = _series(module_check.run)
     return {
         "layout": {
             "modules": config.N_MODULES,

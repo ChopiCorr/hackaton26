@@ -16,13 +16,16 @@ import argparse
 import gzip
 import json
 import re
+import shutil
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from pydantic import ValidationError
 
-from backend.analytics import config
+from backend.analytics import cases, config
+from backend.analytics.validation import pack_errors, required_columns
 from backend.bms.schema import BmsLog
 
 CASES_DIR = config.CASES_DIR
@@ -43,7 +46,7 @@ def read(path: str | Path) -> BmsLog:
         opener = gzip.open if path.suffix == ".gz" else open
         with opener(path, "rt", encoding="utf-8") as f:
             raw = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise BmsLogError(f"cannot read {path}: {e}") from None
     return parse(raw)
 
@@ -123,9 +126,9 @@ def telemetry_frame(log: BmsLog) -> pd.DataFrame:
     missing = [c for c in required if c not in df]
     if missing:
         raise BmsLogError(f"required pack channels missing: {missing}")
-    for c in df.columns:
-        if c.endswith("_balancing"):
-            df[c] = df[c].fillna(0).astype(int)
+    for optional in pack_cols.values():
+        if optional not in df:
+            df[optional] = np.nan
     # Charging events: actively charging vs rest after charging.
     kind = df["event_id"].map(etype)
     charging = kind.isin(["dcfc", "ac"])
@@ -145,7 +148,7 @@ def dtc_frame(log: BmsLog) -> pd.DataFrame:
     rows = []
     for d in log.dtcs:
         occ = d.occurrence_log or [None]
-        for o in occ:
+        for index, o in enumerate(occ):
             rows.append(
                 {
                     "ts": pd.Timestamp(o.t if o else d.first_seen),
@@ -154,9 +157,30 @@ def dtc_frame(log: BmsLog) -> pd.DataFrame:
                     "cell": d.cell,
                     "detail": (o.detail if o and o.detail else d.detail),
                     "event_id": (o.event_id if o and o.event_id else d.event_id),
+                    "occurrences": 1 + max(0, d.occurrences - len(occ))
+                    if index == 0
+                    else 1,
+                    "status": d.status,
+                    "first_seen": d.first_seen,
+                    "last_seen": d.last_seen,
+                    "freeze_frame": json.dumps(d.freeze_frame)
+                    if d.freeze_frame
+                    else None,
                 }
             )
-    cols = ["ts", "code", "module", "cell", "detail", "event_id"]
+    cols = [
+        "ts",
+        "code",
+        "module",
+        "cell",
+        "detail",
+        "event_id",
+        "occurrences",
+        "status",
+        "first_seen",
+        "last_seen",
+        "freeze_frame",
+    ]
     return pd.DataFrame(rows, columns=cols).sort_values("ts").reset_index(drop=True)
 
 
@@ -171,15 +195,17 @@ def case_file(
         d = drive[drive["event_id"].isin(ids)]
         if d.empty or "bms_range_km" not in d:
             return None
-        return round(
-            float((d["bms_range_km"] / d["pack_soc_pct"].clip(lower=5)).median() * 100)
+        value = float(
+            (d["bms_range_km"] / d["pack_soc_pct"].clip(lower=5)).median() * 100
         )
+        return round(value) if np.isfinite(value) else None
 
     dev = dtc[dtc["code"] == "CELL_VOLTAGE_DEVIATION"].dropna(subset=["module", "cell"])
-    flagged = dev.iloc[-1] if len(dev) else None
+    dev = dev[dev["status"] != "history"]
+    flagged = dev.sort_values("last_seen").iloc[-1] if len(dev) else None
     p = log.pack
     mods = p.modules
-    reported = log.reported_on or trips["end"].max()
+    reported = log.reported_on or ev["end"].max()
     return {
         "vehicle": f"{log.vehicle.model}; {p.cells_in_series}s {p.chemistry} pack, "
         f"{len(mods)} {p.cooling}-cooled modules x {mods[0].cells} cells "
@@ -191,13 +217,13 @@ def case_file(
                 full_range(trips["event_id"].iloc[:10]),
                 full_range(trips["event_id"].iloc[-5:]),
             ],
-            "dtc_counts": dtc["code"].value_counts().to_dict(),
+            "dtc_counts": dtc.groupby("code")["occurrences"].sum().to_dict(),
             "flagged_cell": (
                 {"module": int(flagged["module"]), "cell": int(flagged["cell"])}
                 if flagged is not None
                 else None
             ),
-            "last_cell_deviation_dtc": str(flagged["ts"])
+            "last_cell_deviation_dtc": str(flagged["last_seen"])
             if flagged is not None
             else None,
         },
@@ -221,41 +247,91 @@ def case_dir_for(log: BmsLog) -> Path:
 
 
 def install(log: BmsLog, case_dir: Path | None = None) -> Path:
-    """Write the analytics tables for this log into a case folder."""
+    """Prepare every output first, then publish with rollback under the case lock."""
     check_topology(log)
     case_dir = Path(case_dir or case_dir_for(log))
-    case_dir.mkdir(parents=True, exist_ok=True)
     tel = telemetry_frame(log)
     ev = events_frame(log)
     dtc = dtc_frame(log)
     float_cols = tel.select_dtypes("float64").columns
     tel[float_cols] = tel[float_cols].astype("float32")
-    tel.to_parquet(case_dir / "telemetry.parquet", index=False)
-    ev.to_csv(case_dir / "events.csv", index=False)
-    dtc.to_csv(case_dir / "dtc_log.csv", index=False)
-    (case_dir / "case.json").write_text(
-        json.dumps(case_file(log, tel, ev, dtc), indent=2, default=str),
-        encoding="utf-8",
-    )
+    case = case_file(log, tel, ev, dtc)
     meta = {
         "vehicle": log.vehicle.model_dump(),
         "source": log.source.model_dump(),
         "pack": log.pack.model_dump(),
     }
-    (case_dir / "bms_meta.json").write_text(
-        json.dumps(meta, indent=2), encoding="utf-8"
-    )
-    # Stale derived files from an earlier import of the same vehicle.
-    for stale in ("calibration.json", "ground_truth.json"):
-        (case_dir / stale).unlink(missing_ok=True)
-    for model_file in (case_dir / "models").glob("*"):
-        model_file.unlink()
+    case_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=".case-import-", dir=case_dir.parent
+    ) as temporary:
+        staged = Path(temporary) / "new"
+        backup = Path(temporary) / "previous"
+        staged.mkdir()
+        backup.mkdir()
+        tel.to_parquet(staged / "telemetry.parquet", index=False)
+        ev.to_csv(staged / "events.csv", index=False)
+        dtc.to_csv(staged / "dtc_log.csv", index=False)
+        (staged / "case.json").write_text(
+            json.dumps(case, indent=2, default=str), encoding="utf-8"
+        )
+        (staged / "bms_meta.json").write_text(
+            json.dumps(meta, indent=2), encoding="utf-8"
+        )
+        (staged / "analysis.json").write_text(
+            json.dumps({"errors": analytical_errors(log, tel)}), encoding="utf-8"
+        )
+        with cases.case_lock:
+            case_dir.mkdir(parents=True, exist_ok=True)
+            outputs = list(staged.iterdir())
+            for output in outputs:
+                previous = case_dir / output.name
+                if previous.exists():
+                    shutil.copy2(previous, backup / output.name)
+            published = []
+            try:
+                for output in outputs:
+                    output.replace(case_dir / output.name)
+                    published.append(output.name)
+            except OSError:
+                for name in reversed(published):
+                    if (backup / name).exists():
+                        (backup / name).replace(case_dir / name)
+                    else:
+                        (case_dir / name).unlink(missing_ok=True)
+                raise
+            # Model fingerprints invalidate derived models without deleting unrelated files.
+            (case_dir / "ground_truth.json").unlink(missing_ok=True)
+            if case_dir.resolve() == config.SCENARIO_DIR:
+                cases.reset_caches()
     return case_dir
+
+
+def analytical_errors(log: BmsLog, telemetry: pd.DataFrame | None = None) -> list[str]:
+    """A valid export can still be insufficient for the current diagnostic tools."""
+    errors = pack_errors(log.pack.model_dump())
+    try:
+        telemetry = telemetry_frame(log) if telemetry is None else telemetry
+    except BmsLogError as error:
+        return errors + [str(error)]
+    missing = sorted(required_columns() - set(telemetry.columns))
+    if missing:
+        errors.append("Missing analytical channels: " + ", ".join(missing))
+    for column in required_columns() - {"ts", "event_id", "event_type"}:
+        if column in telemetry and not np.isfinite(telemetry[column]).any():
+            errors.append(f"Channel {column} has no usable samples")
+    trips = telemetry[telemetry["event_type"] == "trip"]
+    if trips.empty or trips.groupby("event_id").size().max() < 20:
+        errors.append("Cell analysis needs a driving event with at least 20 samples")
+    return errors
 
 
 def summary(log: BmsLog) -> dict:
     sig = log.signals
+    errors = analytical_errors(log)
     return {
+        "analysis_ready": not errors,
+        "analysis_errors": errors,
         "vehicle": log.vehicle.model_dump(),
         "source": log.source.kind,
         "pack": f"{log.pack.cells_in_series}s, {len(log.pack.modules)} modules, "

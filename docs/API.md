@@ -84,6 +84,18 @@ parameter to `GET /series/ml`, returns 409 if another case is active.
 investigation runs. The first request after a switch retrains the ML baseline for that
 vehicle (a few seconds).
 
+Validation checks the file format; its `summary.analysis_ready` and
+`summary.analysis_errors` describe whether the current diagnostic tools can use it.
+Case metadata also carries `ready` and `analysis_errors`. A partial file remains
+available through the workspace chart API, but starting an investigation or calling
+diagnostic endpoints returns `422` with missing-channel/compatibility details.
+Twenty historical events are additionally needed to train ML; physical tools
+report unavailable ML evidence when that history is insufficient.
+
+Both `/logs` and the BMS upload endpoints accept `.json` and `.json.gz` bodies.
+They share JSON/gzip decoding and return `422` for invalid or truncated compressed
+files. Chart data uses normalized numerical values and timestamps from the schema.
+
 ## Investigations
 
 ### Start

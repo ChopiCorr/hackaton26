@@ -1,6 +1,7 @@
 """System prompt, case message, and verdict schema for the "Dr. House" agent."""
 
 import json
+import math
 
 SYSTEM_PROMPT = """\
 You are "Dr. House", a forensic diagnostician for electric-vehicle traction batteries. \
@@ -237,6 +238,11 @@ def _schema_problems(value, schema: dict, path: str) -> list[str]:
             for k in schema.get("required", [])
             if k not in value
         ]
+        if schema.get("additionalProperties") is False:
+            out += [
+                f"{path}.{key} is not allowed"
+                for key in value.keys() - schema.get("properties", {}).keys()
+            ]
         for k, sub in schema.get("properties", {}).items():
             if k in value:
                 out += _schema_problems(value[k], sub, f"{path}.{k}")
@@ -250,6 +256,23 @@ def _schema_problems(value, schema: dict, path: str) -> list[str]:
         return out
     if "enum" in schema and value not in schema["enum"]:
         return [f"{path} must be one of {schema['enum']}"]
+    valid_type = (
+        ("string" in kinds and isinstance(value, str))
+        or ("boolean" in kinds and isinstance(value, bool))
+        or (
+            "integer" in kinds
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+        )
+        or (
+            "number" in kinds
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+    )
+    if not valid_type:
+        return [f"{path} must have type {kind}"]
     return []
 
 

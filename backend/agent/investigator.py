@@ -30,6 +30,7 @@ from backend.agent.prompts import (
 )
 from backend.analytics import config
 from backend.analytics.tools import TOOL_SPECS, run_tool
+from backend.storage import write_json
 
 # OpenCode inference API (OpenAI-compatible); Z.ai direct: https://api.z.ai/api/paas/v4/
 DEFAULT_BASE_URL = "https://opencode.ai/inference/openai/v1"
@@ -307,16 +308,17 @@ class Investigation:
         return out
 
     def run(self, case: dict | None = None) -> dict:
-        case = case or load_case()
         started = time.monotonic()
-        messages: list = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": case_message(case)},
-        ]
-        self._emit({"type": "start", "model": self.model, "effort": self.effort})
-        self._case, self._started = case, started
+        self._case, self._started = case or {}, started
         self._state = {"verdict": None, "status": "running", "turn": 0, "error": None}
         try:
+            case = case or load_case()
+            self._case = case
+            messages: list = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": case_message(case)},
+            ]
+            self._emit({"type": "start", "model": self.model, "effort": self.effort})
             self._loop(messages)
         except BaseException as e:  # keep a partial report on Ctrl+C or API errors
             self._state["status"] = (
@@ -326,7 +328,7 @@ class Investigation:
             )
             self._state["error"] = str(e)[:500] or type(e).__name__
             self._emit({"type": "aborted", "status": self._state["status"]})
-            save(self._record(case, started))
+            save(self._record(self._case, started))
             raise
         return save(self._record(case, started))
 
@@ -416,9 +418,7 @@ class Investigation:
 def save(record: dict) -> dict:
     config.INVESTIGATIONS_DIR.mkdir(parents=True, exist_ok=True)
     path = config.INVESTIGATIONS_DIR / f"{record['id']}.json"
-    path.write_text(
-        json.dumps(record, indent=2, ensure_ascii=False, default=str), encoding="utf-8"
-    )
+    write_json(path, record, indent=2, ensure_ascii=False, default=str)
     return record
 
 

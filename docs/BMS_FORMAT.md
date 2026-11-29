@@ -32,7 +32,11 @@ expected evidence. The separate `minimal.bms.json` file demonstrates syntax only
 | `dtcs` | list | diagnostic trouble codes |
 | `signals` | object | time-aligned sensor channels |
 
-Datetimes are ISO 8601 (`2020-07-01T13:44:16`), vehicle local time.
+Datetimes are ISO 8601 (`2020-07-01T13:44:16`). Offset-aware timestamps (including
+`Z`) are normalized to UTC and stored without a timezone suffix. Timestamps without
+an offset are kept as supplied; use one consistent clock for the whole file.
+Samples must increase strictly within each event and lie within that event's
+start/end interval. Event IDs must be unique, and every event needs samples.
 
 ## Pack topology
 
@@ -98,6 +102,14 @@ Columnar: one shared time axis and one array per channel.
 ```
 
 `null` is a dropped sample. Every channel has exactly as many values as `t`.
+Non-finite numbers (`NaN` and infinity) are rejected; use `null` for missing data.
+
+Format validity is separate from analytical readiness. The validation summary
+contains `analysis_ready` and `analysis_errors`. Partial files can be imported and
+charted, but diagnostic endpoints return `422` until the required measurements
+are present. The current calibration supports the configured NMC pack and sensor
+positions; incompatible capacity/sensor metadata is reported as unavailable for
+analysis instead of silently applying the wrong physical constants.
 
 | Channel | Level (address) | Unit |
 | --- | --- | --- |

@@ -67,14 +67,38 @@ def get(investigation_id: str) -> dict | None:
     if inv is not None:
         return live_record(inv)
     path = config.INVESTIGATIONS_DIR / f"{investigation_id}.json"
-    if not path.exists() or path.stat().st_size == 0:
+    if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(record, dict)
+            or "id" not in record
+            or "status" not in record
+            or not isinstance(record.get("trace", []), list)
+        ):
+            raise ValueError("missing report fields")
+    except (OSError, ValueError) as error:
+        return {
+            "id": investigation_id,
+            "status": "error: InvalidRecord",
+            "error": f"Cannot read saved report: {error}",
+            "trace": [],
+        }
+    if record["status"] in ("starting", "running"):
+        record = {
+            **record,
+            "status": "interrupted",
+            "error": "Backend restarted before this investigation finished.",
+        }
+    return record
 
 
 def summary(record: dict) -> dict:
-    v = record.get("verdict") or {}
-    rc = v.get("root_cause") or {}
+    v = record.get("verdict")
+    v = v if isinstance(v, dict) else {}
+    rc = v.get("root_cause")
+    rc = rc if isinstance(rc, dict) else {}
     return {
         "id": record["id"],
         "case_id": record.get("case_id"),
@@ -99,10 +123,9 @@ def list_all() -> list[dict]:
         for path in sorted(config.INVESTIGATIONS_DIR.glob("*.json"), reverse=True):
             if path.stem in ids or path.stat().st_size == 0:
                 continue
-            try:
-                saved.append(json.loads(path.read_text(encoding="utf-8")))
-            except json.JSONDecodeError, UnicodeDecodeError:
-                continue
+            record = get(path.stem)
+            if record is not None:
+                saved.append(record)
     return [summary(r) for r in live + saved]
 
 

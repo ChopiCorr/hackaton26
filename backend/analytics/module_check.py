@@ -19,7 +19,15 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from backend.analytics import config, ml_baseline
+from backend.analytics import cases, config, ml_baseline
+from backend.analytics.numerics import (
+    capacity_deviation,
+    cumulative_ah,
+    event_durations,
+    fit_current_offset,
+    sample_durations,
+    weighted_mean,
+)
 from backend.analytics.tools import (
     _cell_temps,
     _event_rows,
@@ -75,14 +83,16 @@ def _onset(dates: pd.Series, values: np.ndarray, threshold: float) -> str | None
 # ----------------------------------------------------------------- cell statistics
 
 
-def _cell_stats(s, module: int, trips: pd.DataFrame, rows_by_event, ref_end) -> dict:
+def _cell_stats(
+    s, module: int, trips: pd.DataFrame, rows_by_event, ref_end, recent_start=None
+) -> dict:
     """Per-trip offsets and resistance/capacity per cell of one module."""
     m = module - 1
     n = config.CELLS_PER_MODULE
     cal = s.cal
     current = s.tel["pack_current_a"].to_numpy(dtype=float)
     soc = s.tel["pack_soc_pct"].to_numpy(dtype=float) / 100.0
-    num, den = np.zeros(n), 0.0
+    num, den = np.zeros(n), np.zeros(n)
     offsets, dates, cap = [], [], [[] for _ in range(n)]
     for e in trips.itertuples():
         rows = rows_by_event[e.event_id]
@@ -91,32 +101,37 @@ def _cell_stats(s, module: int, trips: pd.DataFrame, rows_by_event, ref_end) -> 
         i = current[rows]
         # Resistance from current steps, normalised to 25 degC.
         di = np.diff(i)
-        mask = np.abs(di) > 40.0
+        dt = sample_durations(s.tel["ts"].iloc[rows])[1:]
+        mask = (np.abs(di) > 40.0) & (dt <= 15.0)
         if mask.sum() >= 5:
             dv = np.diff(s.volts[rows, m, :], axis=0)
             ratio = cal.r_ratio_to_25c(_cell_temps(s, rows, module)[1:])
-            dvn = dv[mask] * ratio[mask]
-            num += (dvn * di[mask, None]).sum(axis=0)
-            den += float((di[mask] ** 2).sum())
+            dvn = dv * ratio
+            valid = mask[:, None] & np.isfinite(dvn)
+            valid &= (valid.sum(axis=0) >= 5)[None, :]
+            num += np.where(valid, dvn * di[:, None], 0).sum(axis=0)
+            den += np.where(valid, di[:, None] ** 2, 0).sum(axis=0)
         # Deviation = offset + dR * I  (offset: SOC imbalance, dR: resistance).
         dev = s.dev_mv[rows, m, :] / 1000.0
-        coef, *_ = np.linalg.lstsq(
-            np.column_stack([np.ones_like(i), i]), dev, rcond=None
-        )
+        coef = fit_current_offset(i, dev)
         offsets.append(coef[0] * 1000.0)
         dates.append(e.start)
-        ah = np.cumsum(-i * 5.0) / 3600.0
-        if ah[-1] > 8.0 and e.end < ref_end:
+        if np.isfinite(i).all() and (recent_start is None or e.start >= recent_start):
+            ah = cumulative_ah(i, s.tel["ts"].iloc[rows])
             resid = dev - np.outer(i, coef[1])
             slope = np.array([cal.docv_dsoc(x) for x in soc[rows]])[:, None]
-            c1 = np.polyfit(ah, resid / slope, 1)[0]
+            dsoc = np.divide(
+                resid, slope, out=np.full_like(resid, np.nan), where=slope > 1e-6
+            )
+            estimates = capacity_deviation(ah, dsoc, config.CELL_CAPACITY_AH)
             for j in range(n):
-                cap[j].append(-c1[j] * config.CELL_CAPACITY_AH * 100.0)
-    r25 = num / den * 1000.0 if den else np.full(n, np.nan)
+                if np.isfinite(estimates[j]):
+                    cap[j].append(estimates[j])
+    r25 = np.divide(num, den, out=np.full(n, np.nan), where=den > 0) * 1000.0
     return {
         "r25_mohm": r25,
-        "offsets_mv": np.array(offsets),  # trips x cells
-        "dates": pd.Series(dates),
+        "offsets_mv": np.array(offsets).reshape(-1, n),  # trips x cells
+        "dates": pd.Series(dates, dtype="datetime64[ns]"),
         "capacity_dev_pct": np.array([np.median(c) if c else np.nan for c in cap]),
     }
 
@@ -124,6 +139,7 @@ def _cell_stats(s, module: int, trips: pd.DataFrame, rows_by_event, ref_end) -> 
 # ----------------------------------------------------------------- the check
 
 
+@cases.locked
 @lru_cache(maxsize=1)
 def run() -> dict:
     s = load_scenario()
@@ -138,6 +154,7 @@ def run() -> dict:
     dtc = s.dtc
     rest = s.tel["event_type"].str.endswith("_rest").to_numpy()
     ts = s.tel["ts"]
+    weights = event_durations(s.tel)
 
     modules = []
     for module in range(1, config.N_MODULES + 1):
@@ -238,11 +255,30 @@ def run() -> dict:
             )
 
         # 4-6. Cells: offset, resistance, capacity.
-        cs = _cell_stats(s, module, trips, rows_by_event, ref_end)
+        cs = _cell_stats(s, module, trips, rows_by_event, ref_end, recent_start)
         recent_mask = (cs["dates"] >= recent_start).to_numpy()
         ref_mask = (cs["dates"] < ref_end).to_numpy()
-        rec_off = np.median(cs["offsets_mv"][recent_mask], axis=0)
-        ref_off = np.median(cs["offsets_mv"][ref_mask], axis=0)
+        rec_off = (
+            np.nanmedian(cs["offsets_mv"][recent_mask], axis=0)
+            if recent_mask.any()
+            else np.full(config.CELLS_PER_MODULE, np.nan)
+        )
+        ref_off = (
+            np.nanmedian(cs["offsets_mv"][ref_mask], axis=0)
+            if ref_mask.any()
+            else np.full(config.CELLS_PER_MODULE, np.nan)
+        )
+        if not np.isfinite(rec_off).all() or not np.isfinite(cs["r25_mohm"]).all():
+            findings.append(
+                {
+                    "code": "INSUFFICIENT_CELL_DATA",
+                    "severity": "WARNING",
+                    "text": "some cell measurements or current transitions are insufficient",
+                    "measured": {},
+                    "reference": {},
+                    "onset": None,
+                }
+            )
         for c in range(config.CELLS_PER_MODULE):
             sev = _grade(abs(rec_off[c]), T_OFFSET_MV)
             if sev != "OK":
@@ -262,7 +298,7 @@ def run() -> dict:
                 )
         r25 = cs["r25_mohm"]
         for c in range(config.CELLS_PER_MODULE):
-            peers = np.median(np.delete(r25, c))
+            peers = np.nanmedian(np.delete(r25, c))
             pct = (r25[c] / peers - 1) * 100 if peers else np.nan
             sev = _grade(pct, T_R_PCT)
             if sev != "OK":
@@ -301,8 +337,10 @@ def run() -> dict:
 
         # 7. Balancing activity while it is permitted (rest after charging).
         b = s.tel[f"mod{module}_balancing"].to_numpy()
-        ref_b = b[rest & (ts < ref_end).to_numpy()].mean()
-        rec_b = b[rest & (ts >= recent_start).to_numpy()].mean()
+        reference_rest = rest & (ts < ref_end).to_numpy()
+        recent_rest = rest & (ts >= recent_start).to_numpy()
+        ref_b = weighted_mean(b[reference_rest], weights[reference_rest])
+        rec_b = weighted_mean(b[recent_rest], weights[recent_rest])
         drop = float(1 - rec_b / ref_b) if ref_b > 0 and np.isfinite(rec_b) else None
         sev = _grade(drop, T_BALANCING_DROP)
         if sev != "OK":
@@ -336,7 +374,7 @@ def run() -> dict:
                 )
 
         # 9. BMS codes that point at this module (reported, not re-derived).
-        codes = dtc[dtc["module"] == module]
+        codes = dtc[(dtc["module"] == module) & (dtc["status"] != "history")]
         for (code, cell), g in codes.groupby(["code", codes["cell"].fillna(0)]):
             findings.append(
                 {
@@ -344,7 +382,10 @@ def run() -> dict:
                     "severity": "WARNING",
                     "cells": [int(cell)] if cell else [],
                     "text": f"BMS reported {code}",
-                    "measured": {"bms_code": code, "occurrences": len(g)},
+                    "measured": {
+                        "bms_code": code,
+                        "occurrences": int(g["occurrences"].sum()),
+                    },
                     "reference": {},
                     "onset": _iso(g["ts"].min()),
                 }

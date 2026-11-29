@@ -10,10 +10,24 @@ Every channel is addressed by ``name`` plus optional ``module``, ``cell`` and
 The full description with an example is in ``docs/BMS_FORMAT.md``.
 """
 
-from datetime import datetime
-from typing import Literal
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    model_validator,
+)
+
+
+def _utc_naive(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
+
+
+Timestamp = Annotated[datetime, AfterValidator(_utc_naive)]
 
 FORMAT = "ev-bms-log"
 VERSION = "1.0"
@@ -68,9 +82,9 @@ class Module(_Strict):
 
 class Pack(_Strict):
     chemistry: str = Field(description="e.g. NMC")
-    cell_capacity_ah: float = Field(gt=0)
+    cell_capacity_ah: FiniteFloat = Field(gt=0)
     cells_in_series: int = Field(ge=1)
-    nominal_energy_kwh: float | None = Field(None, gt=0)
+    nominal_energy_kwh: FiniteFloat | None = Field(None, gt=0)
     cooling: Literal["liquid", "refrigerant", "air"]
     modules: list[Module]
 
@@ -82,6 +96,8 @@ class Pack(_Strict):
         if sum(m.cells for m in self.modules) != self.cells_in_series:
             raise ValueError("cells of all modules must add up to cells_in_series")
         for m in self.modules:
+            if len({s.id for s in m.temp_sensors}) != len(m.temp_sensors):
+                raise ValueError(f"module {m.id}: duplicate temperature sensor id")
             for s in m.temp_sensors:
                 if s.near_cell > m.cells:
                     raise ValueError(f"module {m.id}: sensor {s.id} near missing cell")
@@ -105,18 +121,24 @@ class Source(_Strict):
 class Event(_Strict):
     event_id: str
     type: Literal["trip", "dcfc", "ac"]
-    start: datetime
-    end: datetime
+    start: Timestamp
+    end: Timestamp
     route: str | None = None
-    elevation_gain_m: float | None = None
-    ambient_c: float | None = None
-    soc_start_pct: float | None = None
-    soc_end_pct: float | None = None
-    gap_after_trip_min: float | None = None
+    elevation_gain_m: FiniteFloat | None = None
+    ambient_c: FiniteFloat | None = None
+    soc_start_pct: FiniteFloat | None = None
+    soc_end_pct: FiniteFloat | None = None
+    gap_after_trip_min: FiniteFloat | None = None
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.end < self.start:
+            raise ValueError("event end must not precede start")
+        return self
 
 
 class Occurrence(_Strict):
-    t: datetime
+    t: Timestamp
     event_id: str | None = None
     detail: str | None = None
 
@@ -124,19 +146,27 @@ class Occurrence(_Strict):
 class Dtc(_Strict):
     code: str
     status: Literal["pending", "confirmed", "active", "history"]
-    first_seen: datetime
-    last_seen: datetime
+    first_seen: Timestamp
+    last_seen: Timestamp
     occurrences: int = Field(ge=1)
     module: int | None = None
     cell: int | None = None
     detail: str | None = None
     event_id: str | None = None
-    freeze_frame: dict[str, float | None] | None = Field(
+    freeze_frame: dict[str, FiniteFloat | None] | None = Field(
         None, description="pack-level values at first_seen, keyed by channel name"
     )
     occurrence_log: list[Occurrence] | None = Field(
         None, description="optional history of every occurrence (extended fault data)"
     )
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.last_seen < self.first_seen:
+            raise ValueError("DTC last_seen must not precede first_seen")
+        if len(self.occurrence_log or []) > self.occurrences:
+            raise ValueError("DTC occurrence_log exceeds the declared count")
+        return self
 
 
 class Channel(_Strict):
@@ -145,7 +175,7 @@ class Channel(_Strict):
     module: int | None = None
     cell: int | None = None
     sensor: str | None = None
-    values: list[float | None]
+    values: list[FiniteFloat | None]
 
     @model_validator(mode="after")
     def _known_and_addressed(self):
@@ -173,16 +203,18 @@ class Channel(_Strict):
 
 
 class Signals(_Strict):
-    sample_period_s: float | None = Field(
+    sample_period_s: FiniteFloat | None = Field(
         None, gt=0, description="nominal; samples may vary"
     )
-    t: list[datetime]
+    t: list[Timestamp]
     event_id: list[str]
     channels: list[Channel]
 
     @model_validator(mode="after")
     def _aligned(self):
         n = len(self.t)
+        if not n or not self.channels:
+            raise ValueError("signals must include samples and channels")
         if len(self.event_id) != n:
             raise ValueError("event_id must align with t")
         for c in self.channels:
@@ -193,17 +225,22 @@ class Signals(_Strict):
         keys = [c.key for c in self.channels]
         if len(set(keys)) != len(keys):
             raise ValueError("duplicate channel address")
+        previous = {}
+        for event, timestamp in zip(self.event_id, self.t, strict=True):
+            if event in previous and timestamp <= previous[event]:
+                raise ValueError(f"timestamps must increase within event {event}")
+            previous[event] = timestamp
         return self
 
 
 class BmsLog(_Strict):
     format: Literal["ev-bms-log"]
     version: Literal["1.0"]
-    created: datetime
+    created: Timestamp
     vehicle: Vehicle
     source: Source
     pack: Pack
-    reported_on: datetime | None = Field(None, description="workshop visit date")
+    reported_on: Timestamp | None = Field(None, description="workshop visit date")
     customer_complaint: list[str] = []
     workshop_preliminary_diagnosis: str | None = None
     events: list[Event]
@@ -214,6 +251,9 @@ class BmsLog(_Strict):
     def _references(self):
         modules = {m.id: m for m in self.pack.modules}
         event_ids = {e.event_id for e in self.events}
+        if not self.events or len(event_ids) != len(self.events):
+            raise ValueError("events must be non-empty and have unique ids")
+        event_map = {e.event_id: e for e in self.events}
 
         def check(where: str, module: int | None, cell: int | None, sensor=None):
             if module is None:
@@ -241,4 +281,12 @@ class BmsLog(_Strict):
         unknown = set(self.signals.event_id) - event_ids
         if unknown:
             raise ValueError(f"signals reference unknown events: {sorted(unknown)[:5]}")
+        for timestamp, event_id in zip(
+            self.signals.t, self.signals.event_id, strict=True
+        ):
+            event = event_map[event_id]
+            if not event.start <= timestamp <= event.end:
+                raise ValueError(f"sample timestamp is outside event {event_id}")
+        if set(self.signals.event_id) != event_ids:
+            raise ValueError("every event must have measurement samples")
         return self

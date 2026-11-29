@@ -9,13 +9,29 @@ for the ML baseline, trains on) the newly active case.
 import json
 import re
 import threading
+from functools import wraps
 from pathlib import Path
 
 from backend.analytics import config
+from backend.analytics.validation import CASE_FILES, analysis_errors
 
 SCENARIO_ID = "scenario"
 _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_lock = threading.Lock()
+case_lock = threading.RLock()
+
+
+def locked(function):
+    """Keep one case stable through an entire calculation and cache publication."""
+
+    @wraps(function)
+    def call(*args, **kwargs):
+        with case_lock:
+            return function(*args, **kwargs)
+
+    for attribute in ("cache_clear", "cache_info"):
+        if hasattr(function, attribute):
+            setattr(call, attribute, getattr(function, attribute))
+    return call
 
 
 def reset_caches() -> None:
@@ -47,12 +63,19 @@ def active_id() -> str:
 
 
 def _ready(d: Path) -> bool:
-    return (d / "case.json").exists() and (d / "telemetry.parquet").exists()
+    return not analysis_errors(d)
 
 
+@locked
 def describe(case_id: str) -> dict:
     d = case_dir(case_id)
-    info = {"case_id": case_id, "active": case_id == active_id(), "ready": _ready(d)}
+    errors = analysis_errors(d)
+    info = {
+        "case_id": case_id,
+        "active": case_id == active_id(),
+        "ready": not errors,
+        "analysis_errors": errors,
+    }
     if (d / "case.json").exists():
         case = json.loads((d / "case.json").read_text(encoding="utf-8"))
         symptoms = case.get("symptoms_observed_by_workshop", {})
@@ -71,18 +94,23 @@ def describe(case_id: str) -> dict:
     return info
 
 
+@locked
 def list_cases() -> list[dict]:
     ids = [SCENARIO_ID]
     if config.CASES_DIR.exists():
-        ids += sorted(p.name for p in config.CASES_DIR.iterdir() if p.is_dir())
+        ids += sorted(
+            p.name
+            for p in config.CASES_DIR.iterdir()
+            if p.is_dir() and not p.name.startswith(".case-import-")
+        )
     return [describe(i) for i in ids]
 
 
 def activate(case_id: str) -> dict:
     d = case_dir(case_id)
-    if not _ready(d):
-        raise KeyError(case_id)
-    with _lock:
+    with case_lock:
+        if not all((d / name).is_file() for name in CASE_FILES):
+            raise KeyError(case_id)
         config.set_case_dir(d)
         reset_caches()
     return describe(case_id)

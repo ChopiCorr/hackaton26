@@ -9,6 +9,7 @@ the telemetry, and the healthy-cell calibration. They never read the answer key
 (``ground_truth.json``).
 """
 
+import json
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
@@ -16,8 +17,18 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from backend.analytics import config
+from backend.analytics import cases, config
 from backend.analytics.cell_model import Calibration, load_calibration
+from backend.analytics.numerics import (
+    capacity_deviation,
+    cumulative_ah,
+    event_durations,
+    fit_current_offset,
+    sample_durations,
+    weighted_mean,
+    weighted_rms,
+)
+from backend.analytics.validation import required_columns
 
 N_MOD = config.N_MODULES
 N_CPM = config.CELLS_PER_MODULE
@@ -62,6 +73,7 @@ class Scenario:
     mod_temp_mean: np.ndarray  # (rows, module) mean of the two sensors
 
 
+@cases.locked
 @lru_cache(maxsize=1)
 def load_scenario() -> Scenario:
     if not config.TELEMETRY_PARQUET.exists():
@@ -69,11 +81,32 @@ def load_scenario() -> Scenario:
             "Scenario not generated; run `uv run python -m backend.analytics.scenario`"
         )
     tel = pd.read_parquet(config.TELEMETRY_PARQUET)
+    missing = sorted(required_columns() - set(tel.columns))
+    if missing:
+        raise ValueError("Missing analytical channels: " + ", ".join(missing))
+    tel["ts"] = pd.to_datetime(tel["ts"], utc=True).dt.tz_localize(None)
+    tel = tel.sort_values("ts").reset_index(drop=True)
     ev = pd.read_csv(config.EVENTS_CSV, parse_dates=["start", "end"])
     dtc = pd.read_csv(config.DTC_CSV, parse_dates=["ts"])
+    for column in ("start", "end"):
+        ev[column] = pd.to_datetime(ev[column], utc=True).dt.tz_localize(None)
+    ev = ev.sort_values("start").reset_index(drop=True)
+    dtc["ts"] = pd.to_datetime(dtc["ts"], utc=True).dt.tz_localize(None)
+    if "occurrences" not in dtc:
+        dtc["occurrences"] = 1
+    if "status" not in dtc:
+        dtc["status"] = "confirmed"
+    for column in ("first_seen", "last_seen"):
+        dtc[column] = (
+            pd.to_datetime(dtc[column], utc=True).dt.tz_localize(None)
+            if column in dtc
+            else dtc["ts"]
+        )
+    if "freeze_frame" not in dtc:
+        dtc["freeze_frame"] = None
     cols = [f"m{m}c{c:02d}_v" for m in range(1, N_MOD + 1) for c in range(1, N_CPM + 1)]
     volts = tel[cols].to_numpy(dtype=float).reshape(len(tel), N_MOD, N_CPM)
-    dev_mv = (volts - np.median(volts, axis=2, keepdims=True)) * 1000.0
+    dev_mv = (volts - np.nanmedian(volts, axis=2, keepdims=True)) * 1000.0
     t1 = tel[[f"mod{m}_t1_c" for m in range(1, N_MOD + 1)]].to_numpy(dtype=float)
     t2 = tel[[f"mod{m}_t2_c" for m in range(1, N_MOD + 1)]].to_numpy(dtype=float)
     stacked = np.stack([t1, t2])
@@ -94,7 +127,7 @@ def _iso(ts) -> str:
 
 
 def _r(x, nd=2):
-    if x is None or (isinstance(x, float) and not np.isfinite(x)):
+    if x is None or not np.isfinite(float(x)):
         return None
     return round(float(x), nd) + 0.0  # + 0.0 turns -0.0 into 0.0
 
@@ -102,10 +135,24 @@ def _r(x, nd=2):
 def _meta(
     sources: list[str], units: dict, limitations: list[str], interval=None, ml=None
 ) -> dict:
+    source_paths = {
+        **SOURCES,
+        "telemetry": str(config.TELEMETRY_PARQUET),
+        "events": str(config.EVENTS_CSV),
+        "dtc": str(config.DTC_CSV),
+    }
+    common = COMMON_LIMITATIONS
+    metadata = config.SCENARIO_DIR / "bms_meta.json"
+    if metadata.exists():
+        source = json.loads(metadata.read_text(encoding="utf-8"))["source"]
+        common = [
+            f"Input source: {source['kind']}. {source['description']}",
+            "Missing sensor samples remain unavailable; they are not healthy measurements.",
+        ]
     meta = {
-        "sources": [SOURCES[s] for s in sources],
+        "sources": [source_paths[s] for s in sources],
         "units": units,
-        "limitations": COMMON_LIMITATIONS + limitations,
+        "limitations": common + limitations,
     }
     if interval is not None:
         meta["interval"] = interval
@@ -172,6 +219,12 @@ def _event_rows(s: Scenario) -> dict[str, np.ndarray]:
     }
 
 
+def _dtc_counts(frame: pd.DataFrame) -> dict:
+    if "occurrences" in frame:
+        return frame.groupby("code")["occurrences"].sum().to_dict()
+    return frame["code"].value_counts().to_dict()
+
+
 def _cell_temps(s: Scenario, rows: np.ndarray, module: int) -> np.ndarray:
     """Interpolate cell temperatures between the two module sensors (rows x cells)."""
     t1 = s.tel[f"mod{module}_t1_c"].to_numpy(dtype=float)[rows]
@@ -205,6 +258,7 @@ def _check_module(module: int | None) -> None:
 # ----------------------------------------------------------------- tool 1
 
 
+@cases.locked
 def get_trip_anomalies(event_id: str | None = None, top_n: int = 8) -> dict:
     """Rank events by thermal/electrical anomalies, or detail one event."""
     s = load_scenario()
@@ -222,12 +276,13 @@ def get_trip_anomalies(event_id: str | None = None, top_n: int = 8) -> dict:
             peak = np.nanmax(s.mod_temp[rows], axis=0)
         hottest = int(np.nanargmax(peak))
         spread = float(peak[hottest] - np.nanmedian(np.delete(peak, hottest)))
-        p95 = np.percentile(np.abs(s.dev_mv[rows]), 95, axis=0)  # (module, cell)
-        wm, wc = np.unravel_index(np.argmax(p95), p95.shape)
-        codes = (
-            s.dtc[s.dtc["event_id"] == e["event_id"]]["code"].value_counts().to_dict()
-        )
-        limited = float((s.tel["power_limit_kw"].to_numpy()[rows] < 100).sum() * 5)
+        p95 = np.nanpercentile(np.abs(s.dev_mv[rows]), 95, axis=0)  # (module, cell)
+        if not np.isfinite(p95).any():
+            raise ValueError(f"No valid cell voltages in event {e['event_id']}")
+        wm, wc = np.unravel_index(np.nanargmax(p95), p95.shape)
+        codes = _dtc_counts(s.dtc[s.dtc["event_id"] == e["event_id"]])
+        dt = sample_durations(s.tel["ts"].iloc[rows])
+        limited = float(dt[s.tel["power_limit_kw"].to_numpy()[rows] < 100].sum())
         flags = []
         if spread > 5:
             flags.append(f"module {hottest + 1} {spread:.1f} K above other modules")
@@ -283,7 +338,11 @@ def get_trip_anomalies(event_id: str | None = None, top_n: int = 8) -> dict:
         r.pop("_score")
     first = (
         s.dtc.groupby("code")
-        .agg(first=("ts", "min"), last=("ts", "max"), n=("ts", "size"))
+        .agg(
+            first=("first_seen", "min"),
+            last=("last_seen", "max"),
+            n=("occurrences", "sum"),
+        )
         .reset_index()
     )
     flagged = [r for r in out if r["flags"]]
@@ -353,8 +412,8 @@ def _event_detail(s: Scenario, event_id: str, rows: np.ndarray) -> dict:
         peak = np.nanmax(temps, axis=0)
         start = np.nanmean(temps[: min(6, len(rows))], axis=0)
     peak_idx = np.nanargmax(np.where(np.isnan(temps), -np.inf, temps), axis=0)
-    p95 = np.percentile(np.abs(s.dev_mv[rows]), 95, axis=0)
-    flat = np.argsort(p95.ravel())[::-1][:3]
+    p95 = np.nanpercentile(np.abs(s.dev_mv[rows]), 95, axis=0)
+    flat = np.argsort(np.nan_to_num(p95.ravel(), nan=-np.inf))[::-1][:3]
     worst = []
     for k in flat:
         m, c = np.unravel_index(k, p95.shape)
@@ -363,7 +422,7 @@ def _event_detail(s: Scenario, event_id: str, rows: np.ndarray) -> dict:
             {
                 "cell": f"m{m + 1}c{c + 1}",
                 "p95_abs_mv": _r(p95[m, c], 0),
-                "mean_mv": _r(d.mean(), 1),
+                "mean_mv": _r(np.nanmean(d), 1),
             }
         )
     n_pts = 12
@@ -405,7 +464,12 @@ def _event_detail(s: Scenario, event_id: str, rows: np.ndarray) -> dict:
                 "valve_cmd_mean_pct": _r(tel[f"mod{m + 1}_valve_cmd_pct"].mean(), 0),
                 "coolant_out_peak_c": _r(tel[f"mod{m + 1}_coolant_out_c"].max(), 1),
                 "balancing_active_min": _r(
-                    tel[f"mod{m + 1}_balancing"].sum() * _dt_min(tel), 0
+                    np.nansum(
+                        tel[f"mod{m + 1}_balancing"].to_numpy()
+                        * sample_durations(tel["ts"])
+                    )
+                    / 60,
+                    0,
                 ),
                 **_ml_module(ml, event_id, m + 1),
             }
@@ -424,6 +488,11 @@ def _event_detail(s: Scenario, event_id: str, rows: np.ndarray) -> dict:
                 "module": None if pd.isna(r.module) else int(r.module),
                 "cell": None if pd.isna(r.cell) else int(r.cell),
                 "detail": r.detail,
+                "status": r.status,
+                "occurrences": int(r.occurrences),
+                "freeze_frame": json.loads(r.freeze_frame)
+                if isinstance(r.freeze_frame, str)
+                else None,
             }
             for r in dtcs.itertuples()
         ],
@@ -451,6 +520,7 @@ def _dt_min(tel: pd.DataFrame) -> float:
 # ----------------------------------------------------------------- tool 2
 
 
+@cases.locked
 def check_cell_health(module: int, cell: int) -> dict:
     """Separate resistance growth, capacity loss and SOC offset for one cell vs its peers."""
     _check_module(module)
@@ -464,7 +534,7 @@ def check_cell_health(module: int, cell: int) -> dict:
     current = s.tel["pack_current_a"].to_numpy(dtype=float)
     soc = s.tel["pack_soc_pct"].to_numpy(dtype=float) / 100.0
 
-    # --- Resistance from 5-s current steps, normalised to 25 degC with LG Arrhenius fit.
+    # --- Resistance from short current steps, normalised to 25 degC.
     num = np.zeros(N_CPM)
     den = np.zeros(N_CPM)
     per_event_r = []
@@ -475,15 +545,20 @@ def check_cell_health(module: int, cell: int) -> dict:
         di = np.diff(current[rows])
         dv = np.diff(s.volts[rows, m, :], axis=0)
         ratio = cal.r_ratio_to_25c(_cell_temps(s, rows, module)[1:])
-        mask = np.abs(di) > 40.0
+        delta_t = sample_durations(s.tel["ts"].iloc[rows])[1:]
+        mask = (np.abs(di) > 40.0) & (delta_t <= 15.0)
         if mask.sum() < 5:
             continue
-        dvn = dv[mask] * ratio[mask]
-        num += (dvn * di[mask, None]).sum(axis=0)
-        den += (di[mask] ** 2).sum()
-        r_target = (dvn[:, cell - 1] * di[mask]).sum() / (di[mask] ** 2).sum()
-        per_event_r.append((eid, r_target))
-    r25 = num / den * 1000.0  # mOhm
+        dvn = dv * ratio
+        valid = mask[:, None] & np.isfinite(dvn)
+        valid &= (valid.sum(axis=0) >= 5)[None, :]
+        event_num = np.where(valid, dvn * di[:, None], 0).sum(axis=0)
+        event_den = np.where(valid, di[:, None] ** 2, 0).sum(axis=0)
+        num += event_num
+        den += event_den
+        if event_den[cell - 1] > 0:
+            per_event_r.append((eid, event_num[cell - 1] / event_den[cell - 1]))
+    r25 = np.divide(num, den, out=np.full(N_CPM, np.nan), where=den > 0) * 1000.0
     peers = np.delete(r25, cell - 1)
     r25_lg = float(cal.r_cell_ohm(25.0) * 1000.0)
 
@@ -494,19 +569,25 @@ def check_cell_health(module: int, cell: int) -> dict:
         if len(rows) < 20:
             continue
         i = current[rows]
-        x = np.column_stack([np.ones_like(i), i])
         dev_v = s.dev_mv[rows, m, :] / 1000.0
-        coef, *_ = np.linalg.lstsq(x, dev_v, rcond=None)  # dev = a + dR * I
+        coef = fit_current_offset(i, dev_v)
         a_mv = coef[0, cell - 1] * 1000.0
         d_r = coef[1, cell - 1] * 1000.0  # mOhm
         slope = cal.docv_dsoc(float(np.mean(soc[rows])))
-        ah = np.cumsum(-i * 5.0) / 3600.0
-        if ah[-1] > 8.0:
+        if np.isfinite(i).all():
+            ah = cumulative_ah(i, s.tel["ts"].iloc[rows])
             resid = dev_v - np.outer(i, coef[1])
-            dsoc = resid / np.array([cal.docv_dsoc(x) for x in soc[rows]])[:, None]
-            c1 = np.polyfit(ah, dsoc, 1)[0]  # d(SOC offset)/d(Ah)
+            ocv_slope = np.array([cal.docv_dsoc(x) for x in soc[rows]])[:, None]
+            dsoc = np.divide(
+                resid,
+                ocv_slope,
+                out=np.full_like(resid, np.nan),
+                where=ocv_slope > 1e-6,
+            )
+            capacities = capacity_deviation(ah, dsoc, config.CELL_CAPACITY_AH)
             for j in range(N_CPM):
-                cap_dev[j].append(-c1[j] * config.CELL_CAPACITY_AH * 100.0)
+                if np.isfinite(capacities[j]):
+                    cap_dev[j].append(capacities[j])
         offset_rows.append(
             {
                 "date": e["start"],
@@ -517,6 +598,8 @@ def check_cell_health(module: int, cell: int) -> dict:
             }
         )
     off = pd.DataFrame(offset_rows)
+    if off.empty:
+        raise ValueError("Cell health needs a driving event with at least 20 samples")
     off["week"] = off["date"].dt.to_period("W").dt.start_time
     weekly = (
         off.groupby("week")
@@ -528,25 +611,36 @@ def check_cell_health(module: int, cell: int) -> dict:
         )
         .reset_index()
     )
-    cap_target = float(np.median(cap_dev[cell - 1])) if cap_dev[cell - 1] else None
-    cap_peers = [float(np.median(v)) for j, v in cap_dev.items() if j != cell - 1 and v]
+    cap_target = float(np.median(cap_dev[cell - 1][-5:])) if cap_dev[cell - 1] else None
+    cap_peers = [
+        float(np.median(v[-5:])) for j, v in cap_dev.items() if j != cell - 1 and v
+    ]
     latest = off.tail(5)
-    i_rms = float(
-        np.sqrt(np.mean(current[s.tel["event_type"].to_numpy() == "trip"] ** 2))
+    weights = np.zeros(len(current))
+    for eid in trips["event_id"]:
+        rows = rows_by_event[eid]
+        weights[rows] = sample_durations(s.tel["ts"].iloc[rows])
+    i_rms = weighted_rms(current, weights)
+    third = max(1, len(per_event_r) // 3)
+    first_r = (
+        np.median([r for _, r in per_event_r[:third]]) * 1000 if per_event_r else np.nan
     )
-    first_r = np.median([r for _, r in per_event_r[: len(per_event_r) // 3]]) * 1000
-    last_r = np.median([r for _, r in per_event_r[-(len(per_event_r) // 3) :]]) * 1000
+    last_r = (
+        np.median([r for _, r in per_event_r[-third:]]) * 1000
+        if per_event_r
+        else np.nan
+    )
     nasa = cal.nasa_aged_reference
     return {
         "cell": f"m{module}c{cell}",
         "internal_resistance_25c": {
             "cell_mohm": _r(r25[cell - 1], 3),
-            "module_peers_median_mohm": _r(np.median(peers), 3),
+            "module_peers_median_mohm": _r(np.nanmedian(peers), 3),
             "module_peers_p10_p90_mohm": [
-                _r(np.percentile(peers, 10), 3),
-                _r(np.percentile(peers, 90), 3),
+                _r(np.nanpercentile(peers, 10), 3),
+                _r(np.nanpercentile(peers, 90), 3),
             ],
-            "vs_peers_pct": _r((r25[cell - 1] / np.median(peers) - 1) * 100, 1),
+            "vs_peers_pct": _r((r25[cell - 1] / np.nanmedian(peers) - 1) * 100, 1),
             "lg_healthy_reference_mohm": _r(r25_lg, 3),
             "vs_lg_healthy_pct": _r((r25[cell - 1] / r25_lg - 1) * 100, 1),
             "first_third_vs_last_third_of_history_mohm": [
@@ -603,7 +697,7 @@ def check_cell_health(module: int, cell: int) -> dict:
                 "rms_current_a": _r(i_rms, 0),
             },
             [
-                "Resistance from 5-s steps includes some fast polarization.",
+                "Resistance uses valid current steps no longer than 15 s and includes fast polarization; null means insufficient measurements.",
                 "LG 3 Ah calibration is scaled to the 60 Ah BMW i3 cell by capacity ratio.",
                 "Cell temperatures are interpolated between two sensors per module.",
             ],
@@ -615,6 +709,7 @@ def check_cell_health(module: int, cell: int) -> dict:
 # ----------------------------------------------------------------- tool 3
 
 
+@cases.locked
 def correlate_external_factors(
     module: int | None = None, split_date: str | None = None
 ) -> dict:
@@ -630,7 +725,10 @@ def correlate_external_factors(
     for k, e in ev.iterrows():
         if e["type"] not in ("dcfc", "ac"):
             continue
-        prev = ev.iloc[:k][ev.iloc[:k]["type"] == "trip"].iloc[-1]
+        preceding = ev.iloc[:k][ev.iloc[:k]["type"] == "trip"]
+        if preceding.empty:
+            continue
+        prev = preceding.iloc[-1]
         rows = rows_by_event[e["event_id"]]
         prow = rows_by_event[prev["event_id"]]
         charge_rows = rows[etype[rows] == e["type"]]
@@ -646,7 +744,12 @@ def correlate_external_factors(
                 "prev_trip": prev["event_id"],
                 "prev_trip_elevation_gain_m": _r(prev["elevation_gain_m"], 0),
                 "prev_trip_discharge_ah": _r(
-                    np.sum(np.clip(-current[prow], 0, None)) * 5 / 3600, 1
+                    np.nansum(
+                        np.clip(-current[prow], 0, None)
+                        * sample_durations(s.tel["ts"].iloc[prow])
+                    )
+                    / 3600,
+                    1,
                 ),
                 "gap_min": _r(e["gap_after_trip_min"], 0),
                 "soc_start_pct": _r(e["soc_start_pct"], 0),
@@ -661,8 +764,12 @@ def correlate_external_factors(
             }
         )
     df = pd.DataFrame(sessions)
+    if df.empty:
+        raise ValueError(
+            "External-factor analysis needs charging sessions preceded by a trip"
+        )
     dc = df[df["type"] == "dcfc"].copy()
-    rises = np.array(dc["module_temp_rise_k"].tolist(), dtype=float)
+    rises = np.array(dc["module_temp_rise_k"].tolist(), dtype=float).reshape(-1, N_MOD)
     factors = {
         "prev_trip_elevation_gain_m": dc["prev_trip_elevation_gain_m"].astype(float),
         "prev_trip_discharge_ah": dc["prev_trip_discharge_ah"].astype(float),
@@ -795,8 +902,9 @@ def _session_cooling(s: Scenario, rows_by_event: dict) -> pd.DataFrame:
         ch = rows[etype[rows] == e["type"]]
         if len(ch) < 10:
             continue
-        dt = 5.0 if e["type"] == "dcfc" else 60.0
-        i2t = float(np.sum(current[ch] ** 2) * dt / 1e6)  # kA^2*s
+        dt = sample_durations(s.tel["ts"].iloc[rows])
+        charging = etype[rows] == e["type"]
+        i2t = float(np.nansum(current[rows][charging] ** 2 * dt[charging]) / 1e6)
         for m in range(N_MOD):
             # Sensor 1 sits at cell 2, away from the busbar hot spot, so it tracks the
             # bulk temperature that the coolant actually sees.
@@ -826,7 +934,20 @@ def _session_cooling(s: Scenario, rows_by_event: dict) -> pd.DataFrame:
                     ),
                 }
             )
-    return pd.DataFrame(out)
+    return pd.DataFrame(
+        out,
+        columns=[
+            "event_id",
+            "type",
+            "start",
+            "module",
+            "i2t",
+            "rise_k",
+            "heating_k_per_ka2s",
+            "coolant_pickup",
+            "valve_cmd_pct",
+        ],
+    )
 
 
 def _change_point(
@@ -842,6 +963,7 @@ def _change_point(
     return best, best_t
 
 
+@cases.locked
 def compare_with_history(
     module: int | None = None, split_date: str | None = None
 ) -> dict:
@@ -851,6 +973,8 @@ def compare_with_history(
     rows_by_event = _event_rows(s)
     cool = _session_cooling(s, rows_by_event)
     dc = cool[cool["type"] == "dcfc"].copy()
+    if dc.empty:
+        raise ValueError("Cooling history needs DC fast-charge sessions")
     # Heating relative to the median of the other modules removes ambient and current.
     med = dc.groupby("event_id")["heating_k_per_ka2s"].transform("median")
     dc["heating_vs_pack"] = dc["heating_k_per_ka2s"] / med
@@ -930,6 +1054,7 @@ def compare_with_history(
     tel = s.tel
     rest = tel["event_type"].str.endswith("_rest").to_numpy()
     per = period(tel["ts"])
+    weights = event_durations(tel)
     balancing = []
     for mm in range(1, N_MOD + 1):
         b = tel[f"mod{mm}_balancing"].to_numpy()
@@ -937,13 +1062,21 @@ def compare_with_history(
             {
                 "module": mm,
                 "active_share_of_rest_before": _r(
-                    b[rest & (per == "before")].mean(), 2
+                    weighted_mean(
+                        b[rest & (per == "before")], weights[rest & (per == "before")]
+                    ),
+                    2,
                 ),
-                "active_share_of_rest_after": _r(b[rest & (per == "after")].mean(), 2),
+                "active_share_of_rest_after": _r(
+                    weighted_mean(
+                        b[rest & (per == "after")], weights[rest & (per == "after")]
+                    ),
+                    2,
+                ),
                 "module_temp_high_dtcs": int(
-                    (
-                        (s.dtc["code"] == "MODULE_TEMP_HIGH") & (s.dtc["module"] == mm)
-                    ).sum()
+                    ((s.dtc["code"] == "MODULE_TEMP_HIGH") & (s.dtc["module"] == mm))
+                    .mul(s.dtc["occurrences"])
+                    .sum()
                 ),
             }
         )
@@ -969,7 +1102,10 @@ def compare_with_history(
                     peak[m] - np.nanmedian(np.delete(peak, m)), 1
                 ),
                 f"module_{target}_worst_cell_dev_p95_mv": _r(
-                    np.percentile(np.abs(s.dev_mv[rows, m, :]), 95, axis=0).max(), 0
+                    np.nanmax(
+                        np.nanpercentile(np.abs(s.dev_mv[rows, m, :]), 95, axis=0)
+                    ),
+                    0,
                 ),
             }
         routes.append(rec)
